@@ -26,7 +26,7 @@ export interface ChatStreamHandlers {
 
 // Types for the exposed Electron API
 interface ElectronAPI {
-  updateContentDimensions: (dimensions: { width: number; height: number; center?: boolean }) => Promise<void>
+  updateContentDimensions: (dimensions: { width: number; height: number; center?: boolean }) => Promise<number | null>
   getScreenshots: () => Promise<Array<{ path: string; preview: string }>>
   deleteScreenshot: (path: string) => Promise<{ success: boolean; error?: string }>
   copyToClipboard: (text: string) => Promise<{ ok: boolean; error?: string }>
@@ -70,6 +70,14 @@ interface ElectronAPI {
 
   // LLM Model Management
   getCurrentLlmConfig: () => Promise<{ provider: string; model: string; isOllama: boolean }>
+  getLocalSystemProfile: () => Promise<{
+    platform: string
+    architecture: string
+    cpuModel: string
+    logicalCores: number
+    totalMemoryBytes: number
+  }>
+  openOllamaDownloadPage: () => Promise<{ ok: boolean; error?: string }>
   getAvailableOllamaModels: () => Promise<string[]>
   getOllamaModelsDetailed: () => Promise<Array<{ name: string; vision: boolean }>>
   getAiProviderModels: (providerId?: string) => Promise<ModelDiscoveryResult>
@@ -308,6 +316,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
 
   // LLM Model Management
   getCurrentLlmConfig: () => ipcRenderer.invoke("get-current-llm-config"),
+  getLocalSystemProfile: () => ipcRenderer.invoke("get-local-system-profile"),
+  openOllamaDownloadPage: () => ipcRenderer.invoke("ollama:open-download-page"),
   getAvailableOllamaModels: () => ipcRenderer.invoke("get-available-ollama-models"),
   getOllamaModelsDetailed: () => ipcRenderer.invoke("get-ollama-models-detailed"),
   getAiProviderModels: (providerId?: string) =>

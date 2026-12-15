@@ -105,11 +105,22 @@ and remote navigation/popups are blocked.
 ### Windows installer
 
 `npm run dist` on a Windows machine produces the NSIS installer and a portable
-EXE in `release/`. Alternatively, the **Windows Installer** GitHub Actions
-workflow builds them on a clean runner: run it manually from the Actions tab
-(artifacts on the run page), or push a `v*` tag to publish a GitHub Release
-with the installer attached. Builds are unsigned, so SmartScreen shows a
-"More info → Run anyway" prompt on first launch.
+EXE in `release/`. Windows packaging requires a trusted code-signing
+certificate; unsigned Windows builds are blocked unless
+`NOTES_ALLOW_UNSIGNED_WINDOWS_BUILD=1` is explicitly set for local development.
+Do not distribute an unsigned build: Windows 11 Smart App Control can block it.
+
+The **Windows Installer** GitHub Actions workflow reads these repository
+secrets for Microsoft Trusted Signing: `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`,
+`AZURE_CLIENT_SECRET`, `NOTES_AZURE_ENDPOINT`, `NOTES_AZURE_ACCOUNT`, and
+`NOTES_AZURE_PROFILE`. Configure them before running the workflow or publishing
+a `v*` tag. A new publisher can still see SmartScreen reputation warnings while
+Microsoft builds download reputation.
+
+If Microsoft Artifact Signing public trust is unavailable for your identity or
+region, the workflow also accepts a trusted CA-issued Authenticode PFX through
+the `WIN_CSC_LINK` and `WIN_CSC_KEY_PASSWORD` repository secrets. Store the PFX
+as a base64 GitHub secret; never commit the certificate or password.
 
 ## License
 

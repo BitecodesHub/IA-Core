@@ -132,7 +132,7 @@ export class ScreenshotHelper {
   }
 
   public async takeScreenshot(
-    hideMainWindow: () => void,
+    hideMainWindow: () => boolean,
     showMainWindow: () => void
   ): Promise<string> {
     // Destination and reset ownership belong to the request, not its eventual turn.
@@ -171,7 +171,7 @@ export class ScreenshotHelper {
 
   /** Capture a user-selected screen region for OCR when AX has no selection. */
   public async takeRegionScreenshot(
-    hideMainWindow: () => void,
+    hideMainWindow: () => boolean,
     showMainWindow: () => void,
     signal: AbortSignal
   ): Promise<string> {
@@ -262,13 +262,17 @@ export class ScreenshotHelper {
 
   private async captureScreenshot(
     request: CaptureRequest,
-    hideMainWindow: () => void,
+    hideMainWindow: () => boolean,
     showMainWindow: () => void,
     capture: () => Promise<Buffer> = () => this.capturePng(),
     signal?: AbortSignal
   ): Promise<string> {
+    let restoreMainWindow = false
     try {
-      hideMainWindow()
+      // Capture visibility only after this request reaches the front of the
+      // serialized capture chain. Sampling before the wait can make a queued
+      // capture believe the window started hidden and leave it hidden afterward.
+      restoreMainWindow = hideMainWindow()
 
       // Let the compositor settle so the overlay is really gone from the frame.
       await new Promise((resolve) => setTimeout(resolve, hideSettleMs(process.platform)))
@@ -314,8 +318,7 @@ export class ScreenshotHelper {
       err.actionable = failure.actionable
       throw err
     } finally {
-      // Ensure window is always shown again
-      showMainWindow()
+      if (restoreMainWindow) showMainWindow()
     }
   }
 

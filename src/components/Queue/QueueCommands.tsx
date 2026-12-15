@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react"
 import { IoLogOutOutline } from "react-icons/io5"
-import { AlertTriangle, Check, Copy, Loader2, Mic, Settings, Square, X } from "lucide-react"
+import { AlertTriangle, Loader2, Mic, Settings, Square, X } from "lucide-react"
 import bitecodesLogo from "../../assets/bitecodes-logo.png"
 import MessageRenderer from "../ui/MessageRenderer"
 
@@ -14,12 +14,9 @@ interface QueueCommandsProps {
 
 type VoicePhase = "idle" | "acquiring" | "recording" | "transcribing"
 
-interface Transcript {
-  text: string
-  analysis?: string
-  analyzing?: boolean
-  at: number
-  duration: number
+interface VoiceResponse {
+  answer?: string
+  analyzing: boolean
 }
 
 interface VoiceError {
@@ -32,9 +29,6 @@ const MAX_RECORD_SECONDS = 300
 const MIN_RECORD_SECONDS = 0.7
 
 const fmtClock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s) % 60).padStart(2, "0")}`
-const fmtTime = (t: number) =>
-  new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-
 /** IPC wraps main-process errors: "Error invoking remote method '…': Error: <reason>". */
 const cleanIpcError = (err: unknown): string =>
   String((err as any)?.message ?? err ?? "")
@@ -87,9 +81,8 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
   const [phase, setPhase] = useState<VoicePhase>("idle")
   const [elapsed, setElapsed] = useState(0)
   const [level, setLevel] = useState(0)
-  const [transcript, setTranscript] = useState<Transcript | null>(null)
+  const [voiceResponse, setVoiceResponse] = useState<VoiceResponse | null>(null)
   const [voiceError, setVoiceError] = useState<VoiceError | null>(null)
-  const [copied, setCopied] = useState(false)
 
   const recorderRef = useRef<MediaRecorder | null>(null)
   const streamRef = useRef<MediaStream | null>(null)
@@ -102,7 +95,6 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
   const audioRequestRef = useRef<string | null>(null)
   const busyRef = useRef(false)
   const mountedRef = useRef(true)
-  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   // Own all resources, including the progress timer while transcription awaits IPC.
   const releaseMic = useCallback(() => {
@@ -141,13 +133,12 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
     return () => {
       mountedRef.current = false
       invalidateRecording()
-      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     }
   }, [invalidateRecording])
 
   const cancelRecording = useCallback(() => {
     invalidateRecording()
-    setTranscript(current => current ? { ...current, analyzing: false } : null)
+    setVoiceResponse(current => current ? { ...current, analyzing: false } : null)
     setPhase("idle")
     setElapsed(0)
     setLevel(0)
@@ -193,12 +184,7 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
         onTranscribed: (early) => {
           if (id !== requestRef.current || !early.text.trim()) return
           transcribed = true
-          setTranscript({
-            text: early.text.trim(),
-            analyzing: early.analyzing,
-            at: early.timestamp,
-            duration: Math.max(1, Math.round(seconds)),
-          })
+          setVoiceResponse(early.analyzing ? { analyzing: true } : null)
           releaseMic()
           busyRef.current = false
           setPhase("idle")
@@ -213,12 +199,7 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
           message: "No speech was detected. Try again a little closer to the microphone.",
         })
       } else {
-        setTranscript({
-          text,
-          analysis: result?.analysis?.trim() || undefined,
-          at: result.timestamp,
-          duration: Math.max(1, Math.round(seconds)),
-        })
+        setVoiceResponse({ answer: result?.analysis?.trim() || undefined, analyzing: false })
         setVoiceError(null)
       }
     } catch (err) {
@@ -226,7 +207,7 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
       if (!transcribed) setVoiceError(friendlyVoiceError(cleanIpcError(err)))
     } finally {
       if (id === requestRef.current) {
-        setTranscript(current => current?.analyzing ? { ...current, analyzing: false } : current)
+        setVoiceResponse(current => current?.analyzing ? { ...current, analyzing: false } : current)
         audioRequestRef.current = null
         releaseMic()
         busyRef.current = false
@@ -253,12 +234,11 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
     // React state has not necessarily rendered before a second activation.
     if (busyRef.current || !mountedRef.current) return
     invalidateRecording()
-    setTranscript(current => current ? { ...current, analyzing: false } : null)
+    setVoiceResponse(current => current ? { ...current, analyzing: false } : null)
     busyRef.current = true
     const id = ++requestRef.current
     setPhase("acquiring")
     setVoiceError(null)
-    setCopied(false)
 
     let stream: MediaStream
     try {
@@ -360,31 +340,8 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
     return () => document.removeEventListener("keydown", onKey)
   }, [phase, cancelRecording])
 
-  const handleCopy = useCallback(async () => {
-    if (!transcript) return
-    let ok = false
-    try {
-      const res = await window.electronAPI.copyToClipboard(transcript.text)
-      ok = res?.ok !== false
-    } catch {
-      ok = false
-    }
-    if (!ok) {
-      try {
-        await navigator.clipboard.writeText(transcript.text)
-        ok = true
-      } catch {
-        return
-      }
-    }
-    if (!mountedRef.current) return
-    setCopied(true)
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
-    copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
-  }, [transcript])
-
   return (
-      <div className="sticky top-0 z-[1000] w-fit shrink-0 p-1" data-overlay-interactive>
+      <div className="relative z-[1000] w-fit shrink-0 p-1" data-overlay-interactive>
       <style>{`
         @keyframes border-flow {
           0% { background-position: 0% 50%; }
@@ -534,15 +491,6 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
           border-color: #ffffff;
         }
 
-        .voice-scroll {
-          scrollbar-width: thin;
-          scrollbar-color: rgba(255, 255, 255, 0.3) rgba(255, 255, 255, 0.06);
-        }
-        .voice-scroll::-webkit-scrollbar { width: 6px; }
-        .voice-scroll::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.06); border-radius: 3px; }
-        .voice-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.3); border-radius: 3px; }
-        .voice-scroll::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.45); }
-
         .rec-pulse { animation: rec-pulse 1.2s ease-in-out infinite; }
         @keyframes rec-pulse {
           0%, 100% { opacity: 1; }
@@ -637,7 +585,6 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
             className="stable-button rounded-lg px-2.5 py-1 text-[11px] leading-none text-white flex items-center gap-1.5"
             onClick={() => void startRecording()}
             type="button"
-            title="Record voice and transcribe it"
             aria-label="Record voice"
           >
             <Mic className="w-3 h-3" />
@@ -722,58 +669,29 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
         </div>
       )}
 
-      {/* Transcript — persistent, readable, copyable. Never auto-dismisses. */}
-      {transcript && (
+      {/* Show only the concise answer, with a quiet progress indicator while it is generated. */}
+      {voiceResponse && (voiceResponse.answer || voiceResponse.analyzing) && (
         <div
-          className="voice-panel mt-3 w-[400px] max-w-[calc(100vw-16px)] text-white"
+          className="voice-panel relative mt-3 w-[400px] max-w-[calc(100vw-16px)] text-white"
           role="status"
           aria-live="polite"
         >
-          <div className="flex items-center gap-2">
-            <Mic className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-white/90">
-              Transcript
-            </span>
-            <span className="text-[10px] text-white/50 tabular-nums whitespace-nowrap">
-              {fmtClock(transcript.duration)} · {fmtTime(transcript.at)}
-            </span>
-            <div className="ml-auto flex items-center gap-1">
-              <button
-                className="voice-action"
-                onClick={() => void handleCopy()}
-                type="button"
-                title="Copy transcript"
-                aria-label="Copy transcript"
-              >
-                {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                {copied ? "Copied" : "Copy"}
-              </button>
-              <button
-                className="voice-icon-btn"
-                onClick={() => { if (phase === "idle") cancelRecording(); setTranscript(null) }}
-                type="button"
-                title="Dismiss"
-                aria-label="Dismiss transcript"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
+          <button
+            className="voice-icon-btn absolute right-2 top-2"
+            onClick={() => { if (phase === "idle") cancelRecording(); setVoiceResponse(null) }}
+            type="button"
+            title="Dismiss answer"
+            aria-label="Dismiss answer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+          {voiceResponse.analyzing ? (
+            <Loader2 className="h-4 w-4 animate-spin text-white/70" aria-label="Preparing answer" />
+          ) : (
+            <div className="select-text pr-7 text-[13px] leading-relaxed text-white">
+              <MessageRenderer text={voiceResponse.answer!} />
             </div>
-          </div>
-          <div className="voice-scroll mt-2 max-h-48 overflow-y-auto pr-1.5">
-            <p className="select-text whitespace-pre-wrap break-words text-[13px] leading-relaxed text-white">
-              {transcript.text}
-            </p>
-            {(transcript.analysis || transcript.analyzing) && (
-              <div className="mt-2.5 border-t border-white/15 pt-2">
-                <span className="text-[10px] font-semibold uppercase tracking-wide text-white/50">
-                  Summary
-                </span>
-                <div className="mt-1 select-text break-words text-xs leading-relaxed text-white/75">
-                  {transcript.analyzing ? <span role="status">Preparing summary…</span> : <MessageRenderer text={transcript.analysis!} />}
-                </div>
-              </div>
-            )}
-          </div>
+          )}
         </div>
       )}
     </div>

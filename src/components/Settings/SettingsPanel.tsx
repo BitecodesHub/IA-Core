@@ -172,7 +172,7 @@ const SettingsPanel: React.FC = () => {
         role="tabpanel"
         aria-labelledby={`${panelId}-tab-${tab}`}
         tabIndex={0}
-        className="max-h-72 overflow-y-auto pr-1"
+        className="pr-1"
       >
         {state.loading && !state.settings && <div className="text-xs text-white/60">Loading…</div>}
         {state.settings && <>

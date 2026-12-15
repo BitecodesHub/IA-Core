@@ -18,15 +18,19 @@ import type { GenerateRequest, LlmProvider, ModelInfo, ProviderHealth } from "./
 import { takeLines } from "./parse"
 
 /**
- * Express mode has no model-listing endpoint, so the catalog is curated. All
- * current Gemini models accept images. Ids that Google retires surface as
- * 404s, which the runtime fallback + self-healing in LLMHelper absorb.
+ * Express mode exposes no model-listing endpoint, so this curated list mirrors
+ * the models currently supported in Express mode. All accept image inputs.
+ * Retired ids surface as 404s, which the runtime fallback + self-healing absorb.
  */
 export const VERTEX_GEMINI_MODELS = [
-  "gemini-2.5-flash",
+  "gemini-3.1-pro-preview",
+  "gemini-3-flash-preview",
   "gemini-2.5-pro",
+  "gemini-2.5-flash",
   "gemini-2.5-flash-lite",
-  "gemini-2.0-flash",
+  "gemini-3-pro-image",
+  "gemini-3.1-flash-image",
+  "gemini-2.5-flash-image",
 ] as const
 
 /**

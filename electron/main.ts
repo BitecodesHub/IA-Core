@@ -35,6 +35,8 @@ protocol.registerSchemesAsPrivileged([
 // Stealth: keep usage/activity logs out of production stdout.
 const isDev = process.env.NODE_ENV === "development"
 
+type TextActionFailure = { ok: false; error: string; code: string }
+
 // Stealth: an unhandled error in the main process would otherwise trigger
 // Electron's native "A JavaScript error occurred in the main process" dialog,
 // which is NOT content-protected and would appear in a screen share. Swallow it
@@ -118,12 +120,24 @@ export class AppState {
     this.processingHelper = new ProcessingHelper(this)
 
     this.textActions = new TextActionCoordinator({
-      selection: (signal) => this.macTextActions.selection(signal),
+      selection: async (signal) => {
+        const result = await this.macTextActions.selection(signal)
+        if ("code" in result && result.code === "NOT_TRUSTED" && !signal.aborted) {
+          return this.requestTextAccessibility("Analyze Selected Text", signal)
+        }
+        return result
+      },
       captureRegion: async (signal) => {
         this.setView("queue")
         return { path: await this.takeRegionScreenshot(signal) }
       },
-      paste: (signal) => this.macTextActions.paste(signal),
+      paste: async (signal) => {
+        const result = await this.macTextActions.paste(signal)
+        if ("code" in result && result.code === "NOT_TRUSTED" && !signal.aborted) {
+          return this.requestTextAccessibility("Paste Copied Answer", signal)
+        }
+        return result
+      },
       session: () => BitecodesAuth.getInstance().getToken(),
       blocked: () => UpdateChecker.getInstance().isUpdateRequired(),
       notify: (openChat) => {
@@ -156,6 +170,33 @@ export class AppState {
   // Getters and Setters
   public getMainWindow(): BrowserWindow | null {
     return this.windowHelper.getMainWindow()
+  }
+
+  /**
+   * A selected-text or paste shortcut is an explicit request to use macOS
+   * Accessibility. Ask macOS for access at that point, then tell the user how
+   * to continue; the permission dialog can change focus, so never replay the
+   * original action against whichever app happens to be focused afterward.
+   */
+  private async requestTextAccessibility(action: string, signal: AbortSignal): Promise<TextActionFailure> {
+    if (signal.aborted) return { ok: false, code: "CANCELLED", error: "The text action was cancelled." }
+
+    const access = await this.macTextActions.requestPermission()
+    if (signal.aborted) return { ok: false, code: "CANCELLED", error: "The text action was cancelled." }
+
+    if (access.trusted) {
+      return {
+        ok: false,
+        code: "NOT_TRUSTED",
+        error: `Accessibility access is enabled. Return to the target app and run ${action} again.`,
+      }
+    }
+
+    return {
+      ok: false,
+      code: "NOT_TRUSTED",
+      error: `macOS needs Accessibility access for ${action}. In System Settings → Privacy & Security → Accessibility, enable Notes and mac-text-actions if listed. Then return to the target app and run ${action} again.`,
+    }
   }
 
   public getView(): "queue" | "solutions" {
@@ -223,8 +264,8 @@ export class AppState {
     this.windowHelper.toggleMainWindow()
   }
 
-  public setWindowDimensions(width: number, height: number, center = false): void {
-    this.windowHelper.setWindowDimensions(width, height, center)
+  public setWindowDimensions(width: number, height: number, center = false): number | null {
+    return this.windowHelper.setWindowDimensions(width, height, center)
   }
 
   public setIgnoreMouseEvents(ignore: boolean): void {
@@ -246,15 +287,18 @@ export class AppState {
   public async takeScreenshot(): Promise<string> {
     if (!this.getMainWindow()) throw new Error("No main window available")
 
-    // The overlay is hidden during capture so it never appears in the shot. Only
-    // restore it afterward if it was visible BEFORE — taking a screenshot must not
-    // reveal a hidden overlay. The window is opened solely via the toggle (B).
-    const wasVisible = this.isVisible()
+    // ScreenshotHelper invokes this only after a queued capture reaches the
+    // front of its chain, so visibility is sampled for this capture rather than
+    // when the hotkey was first pressed.
     this.hintOverlay.destroy()
     const screenshotPath = await this.screenshotHelper.takeScreenshot(
-      () => this.hideMainWindow(),
       () => {
-        if (wasVisible) this.showMainWindow()
+        const wasVisible = this.isVisible()
+        this.hideMainWindow()
+        return wasVisible
+      },
+      () => {
+        this.showMainWindow()
       }
     )
 
@@ -264,12 +308,15 @@ export class AppState {
   public async takeRegionScreenshot(signal: AbortSignal): Promise<string> {
     if (!this.getMainWindow()) throw new Error("No main window available")
 
-    const wasVisible = this.isVisible()
     this.hintOverlay.destroy()
     return this.screenshotHelper.takeRegionScreenshot(
-      () => this.hideMainWindow(),
       () => {
-        if (wasVisible) this.showMainWindow()
+        const wasVisible = this.isVisible()
+        this.hideMainWindow()
+        return wasVisible
+      },
+      () => {
+        this.showMainWindow()
       },
       signal
     )

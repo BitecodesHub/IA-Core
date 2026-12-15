@@ -66,9 +66,9 @@ export class WindowHelper {
    * otherwise the top-left corner stays put so the overlay does not jump while
    * the user works.
    */
-  public setWindowDimensions(width: number, height: number, center = false): void {
-    if (!this.mainWindow || this.mainWindow.isDestroyed()) return
-    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return
+  public setWindowDimensions(width: number, height: number, center = false): number | null {
+    if (!this.mainWindow || this.mainWindow.isDestroyed()) return null
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
     // A newly appearing gate centres once; later user placement is preserved.
     if (center && !this.gateShowing) this.gateMovedByUser = false
     this.gateShowing = center
@@ -85,6 +85,7 @@ export class WindowHelper {
       width: w,
       height: h,
     }, area))
+    return area.height
   }
 
   public createWindow(): void {
@@ -267,6 +268,15 @@ export class WindowHelper {
   private setupWindowListeners(): void {
     if (!this.mainWindow) return
 
+    // Keep the cached state aligned with native hide/show actions as well as
+    // calls made through this helper (for example, macOS Cmd+H).
+    this.mainWindow.on("show", () => {
+      this.isWindowVisible = true
+    })
+    this.mainWindow.on("hide", () => {
+      this.isWindowVisible = false
+    })
+
     // Electron emits move/resize many times per second during a drag. Update the
     // in-memory bounds immediately (cheap) but debounce the settings.set — which
     // runs merge/coerce/diff/emit and native re-apply — so a drag persists once,
@@ -321,7 +331,8 @@ export class WindowHelper {
   }
 
   public isVisible(): boolean {
-    return this.isWindowVisible
+    const win = this.mainWindow
+    return Boolean(win && !win.isDestroyed() && win.isVisible())
   }
 
   public hideMainWindow(): void {
@@ -410,7 +421,7 @@ export class WindowHelper {
   }
 
   public toggleMainWindow(): void {
-    if (this.isWindowVisible) {
+    if (this.isVisible()) {
       this.hideMainWindow()
     } else {
       this.showMainWindow()

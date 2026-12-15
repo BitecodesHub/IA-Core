@@ -56,14 +56,14 @@ const WindowTab: React.FC = () => {
       {toggle(
         "Content protection",
         "contentProtection",
-        "Excludes the window from screen shares & recordings"
+        "Excludes this window from compatible capture apps; some newer macOS recorders can still capture it, so hide the window while recording"
       )}
       {toggle("Hide from Dock / taskbar", "skipTaskbar")}
       {toggle("Hide from Mission Control (macOS)", "hiddenInMissionControl")}
       {toggle("Show tray icon", "trayEnabled", "Off = no menu-bar/tray footprint")}
       <div className="text-[10px] text-white/40 pt-1">
-        Stealth limits: the process is still visible in Activity Monitor / Task Manager, and some
-        OS-level region screenshots cannot be excluded.
+        Stealth limits: the process remains visible in Activity Monitor / Task Manager. Some
+        macOS ScreenCaptureKit recorders and OS-level region screenshots can still capture this window.
       </div>
       <div className="space-y-2 border-t border-white/15 pt-2.5">
         <button

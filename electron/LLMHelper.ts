@@ -225,7 +225,10 @@ export class LLMHelper {
     const cached = this.modelCache.get(providerId)
     if (!opts.force && cached && Date.now() - cached.at < 30_000) return cached.models
     const config = this.settings.get("ai").providers[providerId]
-    if (!config || !config.enabled) return []
+    // A manual Discover action is explicit consent to contact this provider's
+    // catalog, even before the provider is enabled for inference. Automatic
+    // runtime discovery still skips disabled providers.
+    if (!config || (!config.enabled && !opts.force)) return []
     const provider = this.createProvider(config)
 
     // Discovery is normally best-effort and NOT retried (it must not stall the

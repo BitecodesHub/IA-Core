@@ -15,6 +15,8 @@ interface ComboboxProps {
   emptyText?: string
   /** Max options rendered at once (perf for providers with hundreds of models). */
   maxVisible?: number
+  /** Placeholder used when no option is selected. */
+  placeholder?: string
   className?: string
 }
 
@@ -36,6 +38,7 @@ const Combobox: React.FC<ComboboxProps> = ({
   loading,
   emptyText = "No matches",
   maxVisible = 100,
+  placeholder,
   className,
 }) => {
   const baseId = useId()
@@ -47,13 +50,15 @@ const Combobox: React.FC<ComboboxProps> = ({
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
   const [active, setActive] = useState(0)
+  const [visibleLimit, setVisibleLimit] = useState(maxVisible)
   const [menuStyle, setMenuStyle] = useState<React.CSSProperties>({})
 
   const selected = options.find((o) => o.value === value)
-  const selectedLabel = selected?.label ?? (value || "Auto")
+  const selectedLabel = selected?.label ?? (value || placeholder || "Auto")
+  const filteredOptions = open ? filterOptions(options, query) : options
 
   const { visible, hiddenCount } = open
-    ? capOptions(filterOptions(options, query), maxVisible)
+    ? capOptions(filteredOptions, visibleLimit)
     : { visible: options, hiddenCount: 0 }
 
   // Keep the active index within the current visible range.
@@ -117,6 +122,7 @@ const Combobox: React.FC<ComboboxProps> = ({
   const openMenu = () => {
     if (disabled) return
     setQuery("")
+    setVisibleLimit(maxVisible)
     // Clamp to the rendered (capped) slice: a selected option past maxVisible is
     // not rendered while browsing, and letting the range-clamp effect park the
     // highlight on the last visible row would commit the wrong model on Enter.
@@ -142,7 +148,12 @@ const Combobox: React.FC<ComboboxProps> = ({
       e.preventDefault()
       e.stopPropagation()
       if (!open) return openMenu()
-      setActive((a) => (visible.length ? (a + 1) % visible.length : 0))
+      if (active >= visible.length - 1 && hiddenCount > 0) {
+        setVisibleLimit(Math.min(visibleLimit + maxVisible, filteredOptions.length))
+        setActive(active + 1)
+      } else {
+        setActive((a) => (visible.length ? (a + 1) % visible.length : 0))
+      }
     } else if (e.key === "ArrowUp") {
       e.preventDefault()
       e.stopPropagation()
@@ -216,6 +227,7 @@ const Combobox: React.FC<ComboboxProps> = ({
           onChange={(e) => {
             setQuery(e.target.value)
             setActive(0)
+            setVisibleLimit(maxVisible)
             if (!open) setOpen(true)
           }}
           onFocus={openMenu}
@@ -250,6 +262,12 @@ const Combobox: React.FC<ComboboxProps> = ({
             // clicks and wheel fall through the overlay to the app behind it.
             data-overlay-interactive
             className="z-50 overflow-y-auto bg-black border border-white/30 rounded shadow-lg text-xs"
+            onScroll={(e) => {
+              const menu = e.currentTarget
+              if (hiddenCount > 0 && menu.scrollHeight - menu.scrollTop - menu.clientHeight < 32) {
+                setVisibleLimit((limit) => Math.min(limit + maxVisible, filteredOptions.length))
+              }
+            }}
           >
             {visible.length === 0 && (
               <li className="px-2 py-1 text-white/60" role="presentation" onMouseDown={keepFocus}>
@@ -332,7 +350,7 @@ const Combobox: React.FC<ComboboxProps> = ({
             })}
             {hiddenCount > 0 && (
               <li className="px-2 py-1 text-white/60" role="presentation" onMouseDown={keepFocus}>
-                +{hiddenCount} more — keep typing to narrow
+                {hiddenCount} more models · scroll to load or type to search
               </li>
             )}
           </ul>,

@@ -29,6 +29,15 @@ jobs:
       - name: Package (no publish)
         if: github.ref_type != 'tag'
         run: npx electron-builder --config electron-builder.config.cjs --win --x64 --arm64 --publish never
+        env:
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          NOTES_AZURE_ENDPOINT: ${{ secrets.NOTES_AZURE_ENDPOINT }}
+          NOTES_AZURE_ACCOUNT: ${{ secrets.NOTES_AZURE_ACCOUNT }}
+          NOTES_AZURE_PROFILE: ${{ secrets.NOTES_AZURE_PROFILE }}
 
       # Tag builds (v*): package and attach the installer to a GitHub Release.
       - name: Package and publish release
@@ -36,6 +45,27 @@ jobs:
         run: npx electron-builder --config electron-builder.config.cjs --win --x64 --arm64 --publish always
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          NOTES_AZURE_ENDPOINT: ${{ secrets.NOTES_AZURE_ENDPOINT }}
+          NOTES_AZURE_ACCOUNT: ${{ secrets.NOTES_AZURE_ACCOUNT }}
+          NOTES_AZURE_PROFILE: ${{ secrets.NOTES_AZURE_PROFILE }}
+
+      - name: Verify Authenticode signatures
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem "release" -Recurse -File -Include "Notes.exe", "Notes-Setup-*.exe", "Notes-Portable-*.exe"
+          if (-not $files) { throw "No Windows app or installer executables were found to verify." }
+          foreach ($file in $files) {
+            $signature = Get-AuthenticodeSignature $file.FullName
+            if ($signature.Status -ne "Valid") {
+              throw "Invalid or missing Authenticode signature on $($file.Name): $($signature.StatusMessage)"
+            }
+            "verified: $($file.Name) ($($signature.SignerCertificate.Subject))"
+          }
 
       # Native modules must be the Windows build: fail loudly if sharp's
       # win32 binary did not make it into the package (it silently falls back

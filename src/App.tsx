@@ -31,6 +31,9 @@ const App: React.FC = () => {
   const blocked = update?.updateRequired === true
   // Gates (sign-in, forced update) are centred cards; the working overlay is not.
   const gated = blocked || signedIn !== true
+  // The queue view owns its scroll area below the capsule. Keep the outer app
+  // viewport from becoming a second scroller that moves the capsule with it.
+  const queueWorkView = !gated && view === "queue"
 
   // Stealth-safe global safety net: swallow unhandled promise rejections / errors
   // so a stray async IPC failure never surfaces an OS error dialog outside the
@@ -100,12 +103,18 @@ const App: React.FC = () => {
         if (width <= 0 || height <= 0) return
         if (lastDimensions?.width === width && lastDimensions.height === height) return
         lastDimensions = { width, height }
-        window.electronAPI?.updateContentDimensions({
+        void window.electronAPI?.updateContentDimensions({
           width,
           height,
           // The sign-in gate is a centred card; the working overlay stays put.
           center: gated,
-        })
+        }).then((workAreaHeight) => {
+          if (workAreaHeight == null) return
+          const value = `${workAreaHeight}px`
+          if (document.documentElement.style.getPropertyValue("--overlay-work-area-height") !== value) {
+            document.documentElement.style.setProperty("--overlay-work-area-height", value)
+          }
+        }).catch(() => {})
       })
     }
 
@@ -181,7 +190,10 @@ const App: React.FC = () => {
       {/* The gate is a fixed-size card: shrink the container to it (w-fit) so
           the window fits it exactly and can be centred; p-4 leaves room for
           its shadow inside the transparent window. */}
-      <div ref={containerRef} className={`app-content w-fit max-w-full max-h-screen overflow-auto text-white ${gated ? "p-4" : "min-h-0"}`}>
+      <div
+        ref={containerRef}
+        className={`app-content w-fit max-w-full ${queueWorkView ? "overflow-hidden" : "max-h-screen overflow-auto"} text-white ${gated ? "p-4" : "min-h-0"}`}
+      >
         <QueryClientProvider client={queryClient}>
           <ToastProvider>
             {blocked && update ? (

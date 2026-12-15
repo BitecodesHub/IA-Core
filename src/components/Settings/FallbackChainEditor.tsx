@@ -11,7 +11,7 @@ interface FallbackChainEditorProps {
   onChange: (chain: string[]) => void
 }
 
-const MAX_CHAIN = 16 // matches schema strArray cap
+const MAX_CHAIN = 2
 
 /**
  * Edits a provider's fallback-model chain (provider.fallbackModels): an ordered
@@ -25,7 +25,7 @@ const FallbackChainEditor: React.FC<FallbackChainEditorProps> = ({
   loading,
   onChange,
 }) => {
-  const list = chain ?? [] // defensive: coercion guarantees an array in production
+  const list = (chain ?? []).slice(0, MAX_CHAIN) // settings coercion also caps persisted chains
   const add = (value: string) => {
     if (!value) return // "Auto" is not a fallback entry
     if (list.includes(value)) return
@@ -36,12 +36,20 @@ const FallbackChainEditor: React.FC<FallbackChainEditorProps> = ({
 
   // Offer only models not already in the chain.
   const available = models.filter((m) => !list.includes(m.name))
+  const options = buildModelOptions(available, { value: "" }).filter((option) => option.kind === "model")
+  const searchHint = loading
+    ? "Loading this provider's model catalog."
+    : models.length
+      ? `Search all ${models.length} discovered models. Choose up to two.`
+      : "Use Discover to load this provider's models."
 
   return (
     <div className="space-y-1.5 border border-white/10 rounded-md p-2">
       <div className="text-xs text-white/70">Fallback models</div>
       <div className="text-[11px] text-white/70">
-        Tried in order if the primary model is rate-limited or down.
+        {models.length
+          ? `Search ${models.length} models; up to two are tried in order if the primary is down.`
+          : "Discover this provider's models to search its fallback catalog."}
       </div>
       {list.length > 0 && (
         <ul className="space-y-1" aria-label="Fallback model chain">
@@ -70,8 +78,11 @@ const FallbackChainEditor: React.FC<FallbackChainEditorProps> = ({
         ariaLabel="Add fallback model"
         value=""
         onChange={add}
-        options={buildModelOptions(available, { value: "", autoLabel: "Add a fallback model…" })}
-        disabled={disabled || chain.length >= MAX_CHAIN}
+        options={options}
+        placeholder={models.length ? "Search fallback models…" : "Discover models to search…"}
+        hint={searchHint}
+        emptyText={models.length ? "No matching models" : "Discover models to load this catalog"}
+        disabled={disabled || list.length >= MAX_CHAIN}
         loading={loading}
         className="w-full"
       />

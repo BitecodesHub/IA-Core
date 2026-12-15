@@ -1,6 +1,6 @@
 // ipcHandlers.ts
 
-import { ipcMain, app, clipboard } from "electron"
+import { ipcMain, app, clipboard, shell } from "electron"
 import path from "node:path"
 import os from "node:os"
 import fs from "node:fs"
@@ -78,7 +78,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   appState.processingHelper.onCancel(() => requests.cancelAll())
   ipcMain.handle("update-content-dimensions", async (_event, payload: unknown) => {
     // Validate: a malformed payload must not reach setWindowDimensions.
-    if (typeof payload !== "object" || payload === null) return
+    if (typeof payload !== "object" || payload === null) return null
     const { width, height, center } = payload as { width?: unknown; height?: unknown; center?: unknown }
     if (
       typeof width === "number" &&
@@ -87,9 +87,8 @@ export function initializeIpcHandlers(appState: AppState): void {
       Number.isFinite(height) &&
       width > 0 &&
       height > 0
-    ) {
-      appState.setWindowDimensions(width, height, center === true)
-    }
+    ) return appState.setWindowDimensions(width, height, center === true)
+    return null
   })
 
   // Click-through toggle: renderer enables capture only while the cursor is over
@@ -310,6 +309,30 @@ export function initializeIpcHandlers(appState: AppState): void {
     } catch (error: any) {
       console.error("Error getting current LLM config:", error)
       throw error
+    }
+  })
+
+  // Local-only diagnostics used by the Ollama setup guide. Hardware details
+  // stay in this process and are never sent to a provider.
+  ipcMain.handle("get-local-system-profile", async (event) => {
+    if (event.sender !== appState.getMainWindow()?.webContents) throw new Error("Access denied.")
+    const cores = os.cpus()
+    return {
+      platform: process.platform,
+      architecture: process.arch,
+      cpuModel: String(cores[0]?.model ?? "").slice(0, 120),
+      logicalCores: cores.length,
+      totalMemoryBytes: os.totalmem(),
+    }
+  })
+
+  ipcMain.handle("ollama:open-download-page", async (event) => {
+    if (event.sender !== appState.getMainWindow()?.webContents) throw new Error("Access denied.")
+    try {
+      await shell.openExternal("https://ollama.com/download")
+      return { ok: true }
+    } catch (error: any) {
+      return { ok: false, error: error?.message ?? "Could not open the Ollama download page." }
     }
   })
 

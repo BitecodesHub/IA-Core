@@ -591,13 +591,13 @@ function providerId(v: unknown, def: string): string {
   return /^[a-zA-Z0-9_.-]{1,64}$/.test(v) && !["__proto__", "prototype", "constructor"].includes(v) ? v : def
 }
 
-/** Coerce to an array of non-empty strings, capped and de-duplicated. */
+/** Coerce to at most two non-empty fallback model names, de-duplicated. */
 function strArray(v: unknown, def: string[]): string[] {
   if (!Array.isArray(v)) return def
   const out = Array.from(
     new Set(v.filter((x): x is string => typeof x === "string" && x.trim().length > 0))
   )
-  return out.slice(0, 16)
+  return out.slice(0, 2)
 }
 
 /**

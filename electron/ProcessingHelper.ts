@@ -186,7 +186,7 @@ export class ProcessingHelper {
 
     try {
       const analysis = await this.llmHelper.chat(
-        `The following is a transcript of an audio clip. Summarize it briefly and suggest possible next actions.\n\nTranscript:\n${text}`,
+        `Answer the spoken question or instruction directly in at most two short sentences and under 40 words. Return only the answer: no preamble, restatement, heading, suggestions, or follow-up. If there is no clear request, state the key point in one concise sentence.\n\nTranscript:\n${text}`,
         signal
       )
       signal?.throwIfAborted()

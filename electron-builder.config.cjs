@@ -4,18 +4,25 @@
 // macOS (removes "Apple could not verify…" entirely):
 //   CSC_LINK / CSC_KEY_PASSWORD  – Developer ID Application certificate (.p12)
 //   APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, APPLE_TEAM_ID – for notarization
-// Windows (removes the SmartScreen "unknown publisher" warning over time):
+// Windows (required for Smart App Control; SmartScreen reputation can still
+// take time to build for a new publisher):
 //   AZURE_TENANT_ID, AZURE_CLIENT_ID, AZURE_CLIENT_SECRET plus
 //   NOTES_AZURE_ENDPOINT, NOTES_AZURE_ACCOUNT, NOTES_AZURE_PROFILE – Trusted Signing
 //
-// Without them, Macs get the stable self-signed signature (scripts/adhoc-sign.cjs)
-// and Windows builds are unsigned, exactly as before.
+// Unsigned Windows packaging is blocked by default. For a local development
+// artifact only, set NOTES_ALLOW_UNSIGNED_WINDOWS_BUILD=1 explicitly.
 const base = require("./package.json").build
 
 const appleReady = Boolean(process.env.CSC_LINK && process.env.APPLE_ID && process.env.APPLE_TEAM_ID)
 const azureReady = Boolean(
-  process.env.AZURE_TENANT_ID && process.env.NOTES_AZURE_ENDPOINT && process.env.NOTES_AZURE_ACCOUNT && process.env.NOTES_AZURE_PROFILE
+  process.env.AZURE_TENANT_ID &&
+  process.env.AZURE_CLIENT_ID &&
+  process.env.AZURE_CLIENT_SECRET &&
+  process.env.NOTES_AZURE_ENDPOINT &&
+  process.env.NOTES_AZURE_ACCOUNT &&
+  process.env.NOTES_AZURE_PROFILE
 )
+const allowUnsignedWindows = process.env.NOTES_ALLOW_UNSIGNED_WINDOWS_BUILD === "1"
 
 const config = JSON.parse(JSON.stringify(base))
 
@@ -36,10 +43,11 @@ if (azureReady) {
     certificateProfileName: process.env.NOTES_AZURE_PROFILE,
   }
 }
+config.win.forceCodeSigning = !allowUnsignedWindows
 
 console.log(
   `[build] signing: macOS ${appleReady ? "Developer ID + notarization" : "stable self-signed"}, ` +
-    `Windows ${azureReady ? "Azure Trusted Signing" : "unsigned"}`
+    `Windows ${azureReady ? "Azure Trusted Signing" : process.env.WIN_CSC_LINK || process.env.CSC_LINK ? "certificate signing" : allowUnsignedWindows ? "unsigned (explicit development opt-in)" : "signing required"}`
 )
 
 module.exports = config

@@ -160,8 +160,13 @@ const ProviderSection: React.FC<ProviderSectionProps> = ({
         text: "No models discovered. Check the endpoint/key, or type a model name.",
       }
     if (status === "ok") return { cls: "text-green-400", text: `${models.length} models` }
-    if (status === "idle" && provider.enabled)
-      return { cls: "text-white/50", text: "Click Discover to load models." }
+    if (status === "idle")
+      return {
+        cls: "text-white/50",
+        text: provider.enabled
+          ? "Click Discover to load models."
+          : "Click Discover to load this provider's catalog.",
+      }
     return { cls: "text-white/50", text: "" }
   })()
 

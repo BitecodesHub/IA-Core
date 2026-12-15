@@ -24,10 +24,10 @@ export function backendOrder(platform: NodeJS.Platform): BackendName[] {
 
 /**
  * Milliseconds to wait after hiding the overlay before grabbing a frame.
- * Windows composites through the DWM, so a hide is not reflected in the next
- * captured frame as promptly as on macOS; too short a wait leaves a ghost of
- * the overlay in the shot.
+ * The window server and DWM publish visibility changes asynchronously; too
+ * short a wait can leave a stale frame containing the overlay.
  */
 export function hideSettleMs(platform: NodeJS.Platform): number {
+  if (platform === "darwin") return 250
   return platform === "win32" ? 180 : 100
 }

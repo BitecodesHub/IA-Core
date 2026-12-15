@@ -13,7 +13,7 @@ const PrivacyTab: React.FC<{ search?: string }> = () => {
         <span className="text-white/70">
           Content protection
           <span className="block text-[10px] text-white/40">
-            Exclude overlay from screen sharing where the OS allows it.
+            Excludes this window from compatible capture apps. Some newer macOS recorders can still capture it, so hide the window while recording.
           </span>
         </span>
         <input

@@ -4,6 +4,7 @@ import type { AiProviderSettings, ReasoningMode } from "../../types/settings"
 import { modeForProviderId, type AiMode } from "../../../electron/llm/mode"
 import ProviderSection from "./ProviderSection"
 import ProviderPicker, { type ProviderKeyState } from "./ProviderPicker"
+import LocalModelSetupGuide from "./LocalModelSetupGuide"
 
 const REASONING: { id: ReasoningMode; label: string; hint: string }[] = [
   { id: "auto", label: "Auto", hint: "Pick Low or High per task automatically" },
@@ -170,6 +171,11 @@ const ModelsTab: React.FC<{ search?: string }> = ({ search = "" }) => {
 
       {/* Offline section */}
       {ollama && (
+        <>
+        <LocalModelSetupGuide
+          selectedVisionModel={ollama.visionModel}
+          onSetVisionModel={(model) => updateProvider("ollama", { visionModel: model })}
+        />
         <ProviderSection
           provider={ollama}
           activeProviderId={activeId}
@@ -178,6 +184,7 @@ const ModelsTab: React.FC<{ search?: string }> = ({ search = "" }) => {
           onActivate={() => activate("ollama")}
           onUpdate={(p) => updateProvider("ollama", p)}
         />
+        </>
       )}
 
       {/* Online section */}

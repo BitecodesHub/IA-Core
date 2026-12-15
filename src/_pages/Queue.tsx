@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react"
+import React, { useState, useEffect, useLayoutEffect, useRef } from "react"
 import { formatProviderError } from "../lib/providerError"
 import { Toast, ToastTitle, ToastDescription } from "../components/ui/toast"
 import QueueCommands from "../components/Queue/QueueCommands"
@@ -27,9 +27,8 @@ const Queue: React.FC<QueueProps> = ({ setView }) => {
   const activeProviderId = settings?.ai.activeProviderId ?? "ollama"
   const mode: "offline" | "online" = activeProviderId === "ollama" ? "offline" : "online"
 
-  const contentRef = useRef<HTMLDivElement>(null)
-  const barRef = useRef<HTMLDivElement>(null)
-
+  const commandsRef = useRef<HTMLDivElement>(null)
+  const [commandsHeight, setCommandsHeight] = useState(56)
   const [chatInput, setChatInput] = useState("")
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const [chatLoading, setChatLoading] = useState(false)
@@ -44,6 +43,19 @@ const Queue: React.FC<QueueProps> = ({ setView }) => {
   const copiedCodeRef = useRef<Set<number>>(new Set())
   // Ids of assistant messages already scanned for an MCQ answer (hinted once).
   const hintedMcqRef = useRef<Set<number>>(new Set())
+
+  useLayoutEffect(() => {
+    const commands = commandsRef.current
+    if (!commands) return
+    const measure = () => {
+      const height = Math.ceil(commands.getBoundingClientRect().height)
+      setCommandsHeight((current) => current === height ? current : height)
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(commands)
+    return () => observer.disconnect()
+  }, [])
 
   const handleChatSend = async (message = chatInput, preserveDraft = false) => {
     if (!message.trim() || screenshotRequestRef.current) return
@@ -331,11 +343,12 @@ const Queue: React.FC<QueueProps> = ({ setView }) => {
     }
   }, [chatMessages])
 
+  // Bound the content scroller by the display work area, leaving the capsule
+  // and an optional update banner outside it. This avoids tying scroll height
+  // to the overlay's current, possibly small window height.
   return (
     <div
-      ref={barRef}
-      style={{ position: "relative", width: "100%", pointerEvents: "auto" }}
-      className="select-none"
+      className="flex w-full flex-col items-center"
     >
       <Toast
         open={toastOpen}
@@ -347,22 +360,23 @@ const Queue: React.FC<QueueProps> = ({ setView }) => {
         <ToastDescription>{toastMessage.description}</ToastDescription>
       </Toast>
 
-      <div ref={contentRef} className="flex flex-col items-center w-full">
+      <div ref={commandsRef} className="flex w-full shrink-0 justify-center">
         <QueueCommands
           screenshots={screenshots}
           mode={mode}
           onChatToggle={() => setIsChatOpen((v) => !v)}
           onSettingsToggle={() => setIsSettingsOpen((v) => !v)}
         />
+      </div>
 
-        {isSettingsOpen && (
-          <div className="mt-3 w-full max-w-2xl" data-overlay-interactive>
-            <SettingsPanel />
-          </div>
-        )}
-
-        {isChatOpen && (
-          <div className="mt-3 w-full max-w-2xl" data-overlay-interactive>
+      {(isSettingsOpen || isChatOpen) && (
+        <div
+          className="mt-3 w-full max-w-2xl overflow-y-auto overscroll-contain pr-1"
+          style={{ maxHeight: `max(0px, calc(var(--overlay-work-area-height, 900px) - ${commandsHeight + 68}px))` }}
+          data-overlay-interactive
+        >
+          {isSettingsOpen && <SettingsPanel />}
+          {isChatOpen && (
             <ChatPanel
               messages={chatMessages}
               input={chatInput}
@@ -371,9 +385,9 @@ const Queue: React.FC<QueueProps> = ({ setView }) => {
               onSend={handleChatSend}
               onStop={handleStopChat}
             />
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }
