@@ -15,6 +15,7 @@ import type { AcceleratorValidation } from "./shortcuts/validation"
 import type { PermissionReport } from "./permissions"
 import type { SettingsPersistenceStatus } from "./config/SettingsService"
 import type { PendingTextAction } from "./TextActionCoordinator"
+import type { ResumeData } from "./config/ResumeService"
 
 type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] }
 
@@ -61,6 +62,7 @@ interface ElectronAPI {
     mimeType: string,
     progress: { id: string; onTranscribed: (result: { text: string; timestamp: number; analyzing: boolean }) => void }
   ) => Promise<{ text: string; analysis?: string; timestamp: number }>
+  transcribeAudioChunk: (data: string, mimeType: string, id: string) => Promise<{ text: string; timestamp: number }>
   cancelAudioTranscription: (id: string) => void
   analyzeAudioFile: (path: string) => Promise<{ text: string; timestamp: number }>
   getImageBase64: (path: string) => Promise<string>
@@ -92,6 +94,37 @@ interface ElectronAPI {
     hasApiKey: boolean
     secureStorageAvailable: boolean
   }>
+  getMeetingKeyStatus: () => Promise<{
+    hasKey: boolean
+    providerName?: string
+    secureStorageAvailable: boolean
+  }>
+  setMeetingKey: (apiKey: string) => Promise<{
+    ok: boolean
+    hasKey: boolean
+    providerName?: string
+    error?: string
+  }>
+  testMeetingKey: (candidateKey?: string) => Promise<{
+    ok: boolean
+    providerName?: string
+    model?: string
+    latencyMs?: number
+    error?: string
+  }>
+  getResume: () => Promise<ResumeData>
+  saveResumeText: (payload: { fileName?: string; text: string; learn?: boolean }) => Promise<{
+    ok: boolean
+    resume?: ResumeData
+    error?: string
+  }>
+  uploadResumeFile: (payload: { fileName: string; base64: string }) => Promise<{
+    ok: boolean
+    resume?: ResumeData
+    error?: string
+  }>
+  clearResume: () => Promise<{ ok: boolean; resume: ResumeData }>
+  onResumeChanged: (callback: (resume: ResumeData) => void) => () => void
   bitecodesStatus: () => Promise<BitecodesAuthState>
   bitecodesLogin: () => Promise<BitecodesAuthState>
   bitecodesCancel: () => Promise<BitecodesAuthState>
@@ -154,6 +187,7 @@ interface ElectronAPI {
 
   /** Streamed local chat. Returns a cancel function. */
   chatStream: (message: string, handlers: ChatStreamHandlers) => () => void
+  meetingChatStream: (message: string, handlers: ChatStreamHandlers) => () => void
 }
 
 // NOTE: a sandboxed preload (sandbox: true) cannot `require()` local modules, so
@@ -305,6 +339,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
       cleanup()
     }
   },
+  transcribeAudioChunk: (data: string, mimeType: string, id: string) =>
+    ipcRenderer.invoke("transcribe-audio-chunk", data, mimeType, id),
   cancelAudioTranscription: (id: string) => {
     audioSubscriptions.get(id)?.()
     ipcRenderer.send("audio:cancel", id)
@@ -329,6 +365,20 @@ contextBridge.exposeInMainWorld("electronAPI", {
     ipcRenderer.invoke("ai-provider:set-api-key", providerId, apiKey),
   getAiProviderSecretStatus: (providerId: string) =>
     ipcRenderer.invoke("ai-provider:secret-status", providerId),
+  getMeetingKeyStatus: () => ipcRenderer.invoke("meeting:get-key-status"),
+  setMeetingKey: (apiKey: string) => ipcRenderer.invoke("meeting:set-key", apiKey),
+  testMeetingKey: (candidateKey?: string) => ipcRenderer.invoke("meeting:test-key", candidateKey),
+  getResume: () => ipcRenderer.invoke("resume:get"),
+  saveResumeText: (payload: { fileName?: string; text: string; learn?: boolean }) =>
+    ipcRenderer.invoke("resume:save-text", payload),
+  uploadResumeFile: (payload: { fileName: string; base64: string }) =>
+    ipcRenderer.invoke("resume:upload-file", payload),
+  clearResume: () => ipcRenderer.invoke("resume:clear"),
+  onResumeChanged: (callback: (resume: ResumeData) => void) => {
+    const subscription = (_: unknown, data: ResumeData) => callback(data)
+    ipcRenderer.on("resume:changed", subscription)
+    return () => ipcRenderer.removeListener("resume:changed", subscription)
+  },
   bitecodesStatus: () => ipcRenderer.invoke("bitecodes:status"),
   bitecodesLogin: () => ipcRenderer.invoke("bitecodes:login"),
   bitecodesCancel: () => ipcRenderer.invoke("bitecodes:cancel"),
@@ -413,27 +463,32 @@ contextBridge.exposeInMainWorld("electronAPI", {
     return () => ipcRenderer.removeListener("shortcuts:status-changed", subscription)
   },
 
-  chatStream: (message: string, handlers: ChatStreamHandlers) => {
-    const id = crypto.randomUUID()
-    const onToken = (_: any, t: string) => handlers.onToken?.(t)
-    const cleanup = () => {
-      ipcRenderer.removeListener(`llm:token:${id}`, onToken)
-      ipcRenderer.removeAllListeners(`llm:done:${id}`)
-      ipcRenderer.removeAllListeners(`llm:error:${id}`)
-    }
-    ipcRenderer.on(`llm:token:${id}`, onToken)
-    ipcRenderer.once(`llm:done:${id}`, (_: any, full: string) => {
-      cleanup()
-      handlers.onDone?.(full)
-    })
-    ipcRenderer.once(`llm:error:${id}`, (_: any, err: string) => {
-      cleanup()
-      handlers.onError?.(err)
-    })
-    ipcRenderer.send("llm:chatStream", { id, message })
-    return () => {
-      ipcRenderer.send("llm:chatCancel", id)
-      cleanup()
-    }
-  },
+  chatStream: (message: string, handlers: ChatStreamHandlers) =>
+    startLlmStream(message, handlers, false),
+  meetingChatStream: (message: string, handlers: ChatStreamHandlers) =>
+    startLlmStream(message, handlers, true),
 } as ElectronAPI)
+
+function startLlmStream(message: string, handlers: ChatStreamHandlers, meeting: boolean) {
+  const id = crypto.randomUUID()
+  const onToken = (_: any, t: string) => handlers.onToken?.(t)
+  const cleanup = () => {
+    ipcRenderer.removeListener(`llm:token:${id}`, onToken)
+    ipcRenderer.removeAllListeners(`llm:done:${id}`)
+    ipcRenderer.removeAllListeners(`llm:error:${id}`)
+  }
+  ipcRenderer.on(`llm:token:${id}`, onToken)
+  ipcRenderer.once(`llm:done:${id}`, (_: any, full: string) => {
+    cleanup()
+    handlers.onDone?.(full)
+  })
+  ipcRenderer.once(`llm:error:${id}`, (_: any, err: string) => {
+    cleanup()
+    handlers.onError?.(err)
+  })
+  ipcRenderer.send("llm:chatStream", { id, message, meeting })
+  return () => {
+    ipcRenderer.send("llm:chatCancel", id)
+    cleanup()
+  }
+}

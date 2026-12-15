@@ -46,7 +46,6 @@ describe("QueueCommands (main capsule)", () => {
     expect(screen.queryByText(/show\/hide/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/keyboard shortcuts/i)).not.toBeInTheDocument()
     expect(screen.queryByText(/toggle window/i)).not.toBeInTheDocument()
-    // The ⌘ / B shortcut key chips are gone from the main screen.
     expect(screen.queryByText("⌘")).not.toBeInTheDocument()
     expect(screen.queryByText("B")).not.toBeInTheDocument()
   })
@@ -57,10 +56,9 @@ describe("QueueCommands (main capsule)", () => {
   })
 })
 
-// --- Voice flow -------------------------------------------------------------
+// --- Live meeting & voice flow ----------------------------------------------
 
 class MockMediaRecorder {
-  static instances: MockMediaRecorder[] = []
   static isTypeSupported = vi.fn(() => true)
   state: "inactive" | "recording" = "inactive"
   mimeType: string
@@ -80,25 +78,62 @@ class MockMediaRecorder {
   }
 }
 
+function makeTone(len: number, amp: number): Float32Array {
+  const out = new Float32Array(len)
+  for (let i = 0; i < len; i++) out[i] = Math.sin(i * 0.25) * amp
+  return out
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
-describe("QueueCommands voice flow", () => {
-  const track = { stop: vi.fn() }
-  const getUserMedia = vi.fn(async () => ({ getTracks: () => [track] }))
+describe("QueueCommands live meeting flow", () => {
+  const micTrack = { stop: vi.fn(), kind: "audio" }
+  const displayAudioTrack = { stop: vi.fn(), kind: "audio" }
+  const displayVideoTrack = { stop: vi.fn(), kind: "video" }
+  const getUserMedia = vi.fn()
+  const getDisplayMedia = vi.fn()
   let api: Record<string, ReturnType<typeof vi.fn>>
   const origMediaRecorder = (globalThis as any).MediaRecorder
   const origMediaDevices = (navigator as any).mediaDevices
+  const origAudioContext = (window as any).AudioContext
 
   beforeEach(() => {
-    track.stop.mockClear()
-    getUserMedia.mockClear()
-    getUserMedia.mockImplementation(async () => ({ getTracks: () => [track] }))
+    micTrack.stop.mockClear()
+    displayAudioTrack.stop.mockClear()
+    displayVideoTrack.stop.mockClear()
+    getUserMedia.mockReset().mockResolvedValue({
+      getTracks: () => [micTrack],
+      getAudioTracks: () => [micTrack],
+    })
+    getDisplayMedia.mockReset().mockResolvedValue({
+      getTracks: () => [displayVideoTrack, displayAudioTrack],
+      getVideoTracks: () => [displayVideoTrack],
+      getAudioTracks: () => [displayAudioTrack],
+      removeTrack: vi.fn(),
+    })
+
     api = {
       analyzeAudioFromBase64: vi.fn(async () => ({
         text: "Hello from the test mic.",
         analysis: "Greet the caller back.",
         timestamp: Date.now(),
       })),
+      transcribeAudioChunk: vi.fn(async () => ({
+        text: "How do you handle database sharding?",
+        timestamp: Date.now(),
+      })),
+      meetingChatStream: vi.fn((_msg, handlers) => {
+        handlers.onToken?.("Use consistent hashing ")
+        handlers.onToken?.("with shard keys.")
+        handlers.onDone?.("Use consistent hashing with shard keys.")
+        return vi.fn()
+      }),
+      chatStream: vi.fn((_msg, handlers) => {
+        handlers.onToken?.("Use consistent hashing ")
+        handlers.onToken?.("with shard keys.")
+        handlers.onDone?.("Use consistent hashing with shard keys.")
+        return vi.fn()
+      }),
       cancelAudioTranscription: vi.fn(),
       copyToClipboard: vi.fn(async () => ({ ok: true })),
       openPrivacySettings: vi.fn(async () => ({ ok: true })),
@@ -106,195 +141,145 @@ describe("QueueCommands voice flow", () => {
     }
     Object.assign((window as any).electronAPI, api)
     ;(globalThis as any).MediaRecorder = MockMediaRecorder
-    ;(navigator as any).mediaDevices = { getUserMedia }
+    ;(navigator as any).mediaDevices = { getUserMedia, getDisplayMedia }
+    delete (window as any).AudioContext
   })
 
   afterEach(() => {
     ;(globalThis as any).MediaRecorder = origMediaRecorder
     if (origMediaDevices === undefined) delete (navigator as any).mediaDevices
     else (navigator as any).mediaDevices = origMediaDevices
+    if (origAudioContext === undefined) delete (window as any).AudioContext
+    else (window as any).AudioContext = origAudioContext
   })
 
-  const startRecording = async (user: ReturnType<typeof userEvent.setup>) => {
-    await user.click(screen.getByRole("button", { name: /record voice/i }))
-    return screen.findByRole("button", { name: /stop recording and transcribe/i })
-  }
+  it("captures opposite-side meeting audio and streams live transcript + answer without stopping", async () => {
+    let processorCallback: ((ev: any) => void) | null = null
+    class MockAudioContext {
+      sampleRate = 16000
+      state = "running"
+      destination = {}
+      resume = vi.fn(async () => {})
+      close = vi.fn(async () => {})
+      createGain = () => ({ gain: { value: 1 }, connect: vi.fn() })
+      createMediaStreamSource = () => ({ connect: vi.fn() })
+      createAnalyser = () => ({
+        fftSize: 512,
+        connect: vi.fn(),
+        getByteTimeDomainData: (arr: Uint8Array) => arr.fill(128),
+      })
+      createScriptProcessor = () => {
+        const node = {
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          set onaudioprocess(fn: ((ev: any) => void) | null) {
+            processorCallback = fn
+          },
+          get onaudioprocess() {
+            return processorCallback
+          },
+        }
+        return node
+      }
+    }
+    ;(window as any).AudioContext = MockAudioContext
 
-  it("records, transcribes, and keeps the transcript on screen (no auto-clear)", async () => {
     const user = userEvent.setup()
     renderBar()
-    await startRecording(user)
-    expect(screen.getByText("0:00")).toBeInTheDocument()
-    await act(() => sleep(850)) // clear the minimum recording length
-    await user.click(screen.getByRole("button", { name: /stop recording and transcribe/i }))
 
-    expect(await screen.findByText("Hello from the test mic.")).toBeInTheDocument()
-    expect(screen.getByText("Summary")).toBeInTheDocument()
-    expect(screen.getByText("Greet the caller back.")).toBeInTheDocument()
-    expect(api.analyzeAudioFromBase64).toHaveBeenCalledOnce()
-    expect(api.analyzeAudioFromBase64.mock.calls[0][1]).toContain("audio/webm")
-    expect(track.stop).toHaveBeenCalled()
+    // Click once to start listening
+    await user.click(screen.getByRole("button", { name: /record voice/i }))
+    expect(await screen.findByRole("button", { name: /stop listening/i })).toBeInTheDocument()
+    // Video track is stopped immediately; loopback audio stays live without requiring mic.
+    expect(displayVideoTrack.stop).toHaveBeenCalledOnce()
+    expect(displayAudioTrack.stop).not.toHaveBeenCalled()
+    expect(getUserMedia).not.toHaveBeenCalled()
+    expect(screen.getByText(/Live · Meeting audio/i)).toBeInTheDocument()
 
-    // The old UI wiped results after 3 s — the transcript must survive.
-    await act(() => sleep(3300))
-    expect(screen.getByText("Hello from the test mic.")).toBeInTheDocument()
+    // Simulate incoming multi-part long question followed by silence pauses while STILL listening
+    api.transcribeAudioChunk
+      .mockResolvedValueOnce({
+        text: "Suppose you have a high-traffic service and",
+        timestamp: Date.now(),
+      })
+      .mockResolvedValueOnce({
+        text: "how do you handle database sharding?",
+        timestamp: Date.now(),
+      })
 
+    await act(async () => {
+      processorCallback!({ inputBuffer: { getChannelData: () => makeTone(10000, 0.2) } })
+      processorCallback!({ inputBuffer: { getChannelData: () => new Float32Array(24000) } }) // 1500ms silence
+      processorCallback!({ inputBuffer: { getChannelData: () => makeTone(10000, 0.2) } })
+      processorCallback!({ inputBuffer: { getChannelData: () => new Float32Array(24000) } }) // 1500ms silence
+    })
+
+    // Both halves stitch into ONE complete question turn and stream the full-context answer WITHOUT stopping
+    const mergedText = "Suppose you have a high-traffic service and how do you handle database sharding?"
+    expect(await screen.findByText(mergedText)).toBeInTheDocument()
+    expect(await screen.findByText("Use consistent hashing with shard keys.")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: /stop listening/i })).toBeInTheDocument()
+    expect(api.transcribeAudioChunk).toHaveBeenCalledTimes(2)
+    expect(api.meetingChatStream).toHaveBeenCalledOnce()
+    expect(api.meetingChatStream.mock.calls[0][0]).toContain(mergedText)
+
+    // Copy works and panel persists after stopping until dismissed
     await user.click(screen.getByRole("button", { name: /copy transcript/i }))
-    expect(api.copyToClipboard).toHaveBeenCalledWith("Hello from the test mic.")
-    expect(await screen.findByText("Copied")).toBeInTheDocument()
+    expect(api.copyToClipboard).toHaveBeenCalledWith(
+      expect.stringContaining(mergedText)
+    )
+
+    await user.click(screen.getByRole("button", { name: /stop listening/i }))
+    expect(displayAudioTrack.stop).toHaveBeenCalled()
+    expect(screen.getByText(mergedText)).toBeInTheDocument()
 
     await user.click(screen.getByRole("button", { name: /dismiss transcript/i }))
-    expect(screen.queryByText("Hello from the test mic.")).not.toBeInTheDocument()
+    expect(screen.queryByText(mergedText)).not.toBeInTheDocument()
+  })
+
+  it("falls back to microphone + MediaRecorder when loopback and ScriptProcessor are unavailable", async () => {
+    delete (navigator as any).mediaDevices.getDisplayMedia
+    const user = userEvent.setup()
+    renderBar()
+
+    await user.click(screen.getByRole("button", { name: /record voice/i }))
+    await screen.findByRole("button", { name: /stop listening/i })
+    await act(() => sleep(850))
+    await user.click(screen.getByRole("button", { name: /stop listening/i }))
+
+    expect(await screen.findByText("Hello from the test mic.")).toBeInTheDocument()
+    expect(screen.getByText("Greet the caller back.")).toBeInTheDocument()
+    expect(micTrack.stop).toHaveBeenCalled()
   }, 15000)
 
-  it.each(["complete", "dismiss", "unmount", "record again"])("shows text before summary and owns late results: %s", async action => {
-    let finish!: (result: { text: string; analysis?: string; timestamp: number }) => void
-    let progress!: Parameters<Window["electronAPI"]["analyzeAudioFromBase64"]>[2]
-    api.analyzeAudioFromBase64.mockImplementation((_data, _mime, callbacks) => {
-      progress = callbacks
-      callbacks.onTranscribed({ text: "Literal **speech**", timestamp: Date.now(), analyzing: true })
-      return new Promise(resolve => { finish = resolve })
-    })
-    const user = userEvent.setup()
-    const view = renderBar()
-    await startRecording(user)
-    await act(() => sleep(850))
-    await user.click(screen.getByRole("button", { name: /stop recording and transcribe/i }))
-    expect(await screen.findByText("Literal **speech**")).toBeInTheDocument()
-    expect(screen.getByText("Preparing summary…")).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: /record voice/i })).toBeEnabled()
-    if (action === "dismiss") await user.click(screen.getByRole("button", { name: /dismiss transcript/i }))
-    if (action === "unmount") view.unmount()
-    if (action === "record again") await startRecording(user)
-    await act(async () => {
-      finish({ text: "Literal **speech**", analysis: "**Brief Summary**\n\n- Learn `Java`", timestamp: Date.now() })
-    })
-    if (action === "complete") {
-      expect(screen.getByText("Brief Summary").tagName).toBe("STRONG")
-      expect(screen.getByText("Java").tagName).toBe("CODE")
-      expect(screen.getByRole("listitem")).toHaveTextContent("Learn Java")
-    } else {
-      expect(api.cancelAudioTranscription).toHaveBeenCalledWith(progress.id)
-      expect(screen.queryByText("Brief Summary")).not.toBeInTheDocument()
-    }
-  })
-
-  it("dismissing a previous transcript does not stop a new recording", async () => {
+  it("discards a session via Escape without transcribing", async () => {
     const user = userEvent.setup()
     renderBar()
-    await startRecording(user)
-    await act(() => sleep(850))
-    await user.click(screen.getByRole("button", { name: /stop recording and transcribe/i }))
-    expect(await screen.findByText("Hello from the test mic.")).toBeInTheDocument()
-    await startRecording(user)
-    await user.click(screen.getByRole("button", { name: /dismiss transcript/i }))
-    expect(screen.getByRole("button", { name: /stop recording and transcribe/i })).toBeInTheDocument()
-    expect(screen.queryByText("Hello from the test mic.")).not.toBeInTheDocument()
-  })
-
-  it.each(["unavailable", "cancelled"])("keeps the early transcript when summary is %s", async mode => {
-    api.analyzeAudioFromBase64.mockImplementation(async (_data, _mime, callbacks) => {
-      callbacks.onTranscribed({ text: "Recognized speech", timestamp: Date.now(), analyzing: true })
-      if (mode === "cancelled") throw new Error("This operation was aborted")
-      return { text: "Recognized speech", timestamp: Date.now() }
-    })
-    const user = userEvent.setup()
-    renderBar()
-    await startRecording(user)
-    await act(() => sleep(850))
-    await user.click(screen.getByRole("button", { name: /stop recording and transcribe/i }))
-    expect(await screen.findByText("Recognized speech")).toBeInTheDocument()
-    expect(screen.queryByText("Preparing summary…")).not.toBeInTheDocument()
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
-  })
-
-  it("discards a recording via cancel without transcribing", async () => {
-    const user = userEvent.setup()
-    renderBar()
-    await startRecording(user)
-    await user.click(screen.getByRole("button", { name: /discard recording/i }))
-    expect(await screen.findByRole("button", { name: /record voice/i })).toBeInTheDocument()
-    expect(api.analyzeAudioFromBase64).not.toHaveBeenCalled()
-    expect(track.stop).toHaveBeenCalled()
-  })
-
-  it("discards a recording via Escape", async () => {
-    const user = userEvent.setup()
-    renderBar()
-    await startRecording(user)
-    const windowShortcut = vi.fn()
-    window.addEventListener("keydown", windowShortcut)
+    await user.click(screen.getByRole("button", { name: /record voice/i }))
+    await screen.findByRole("button", { name: /stop listening/i })
     await user.keyboard("{Escape}")
-    window.removeEventListener("keydown", windowShortcut)
-    expect(windowShortcut).not.toHaveBeenCalled()
     expect(await screen.findByRole("button", { name: /record voice/i })).toBeInTheDocument()
+    expect(displayAudioTrack.stop).toHaveBeenCalled()
+    expect(api.transcribeAudioChunk).not.toHaveBeenCalled()
     expect(api.analyzeAudioFromBase64).not.toHaveBeenCalled()
   })
 
-  it("releases a microphone that arrives after unmount", async () => {
-    let resolve!: (stream: { getTracks: () => typeof track[] }) => void
+  it("releases audio tracks that arrive after unmount", async () => {
+    delete (navigator as any).mediaDevices.getDisplayMedia
+    let resolve!: (stream: any) => void
     getUserMedia.mockImplementation(() => new Promise((done) => { resolve = done }))
     const user = userEvent.setup()
     const view = renderBar()
     await user.click(screen.getByRole("button", { name: /record voice/i }))
     view.unmount()
-    await act(async () => { resolve({ getTracks: () => [track] }) })
-    expect(track.stop).toHaveBeenCalledOnce()
-    expect(api.analyzeAudioFromBase64).not.toHaveBeenCalled()
-  })
-
-  it("releases a microphone that arrives after Escape cancels acquisition", async () => {
-    let resolve!: (stream: { getTracks: () => typeof track[] }) => void
-    getUserMedia.mockImplementation(() => new Promise((done) => { resolve = done }))
-    const user = userEvent.setup()
-    renderBar()
-    await user.click(screen.getByRole("button", { name: /record voice/i }))
-    await user.keyboard("{Escape}")
-    await act(async () => { resolve({ getTracks: () => [track] }) })
-    expect(track.stop).toHaveBeenCalledOnce()
-    expect(screen.getByRole("button", { name: /record voice/i })).toBeInTheDocument()
-    expect(api.analyzeAudioFromBase64).not.toHaveBeenCalled()
-  })
-
-  it("releases the microphone if recorder startup throws", async () => {
-    const start = vi.spyOn(MockMediaRecorder.prototype, "start").mockImplementationOnce(() => {
-      throw new Error("Recorder unavailable")
+    await act(async () => {
+      resolve({ getTracks: () => [micTrack], getAudioTracks: () => [micTrack] })
     })
-    const user = userEvent.setup()
-    renderBar()
-    await user.click(screen.getByRole("button", { name: /record voice/i }))
-    expect(await screen.findByText(/could not start recording/i)).toBeInTheDocument()
-    expect(track.stop).toHaveBeenCalled()
-    expect(api.analyzeAudioFromBase64).not.toHaveBeenCalled()
-    start.mockRestore()
+    expect(micTrack.stop).toHaveBeenCalledOnce()
   })
 
-  it("rejects a too-short recording with a friendly message and no request", async () => {
-    const user = userEvent.setup()
-    renderBar()
-    await startRecording(user)
-    await user.click(screen.getByRole("button", { name: /stop recording and transcribe/i }))
-    expect(await screen.findByText(/too short/i)).toBeInTheDocument()
-    expect(api.analyzeAudioFromBase64).not.toHaveBeenCalled()
-  })
-
-  it("shows a sign-in error card with a retry action when transcription fails", async () => {
-    api.analyzeAudioFromBase64.mockRejectedValue(
-      new Error("Error invoking remote method 'analyze-audio': Error: Sign in with Bitecodes to use Notes.")
-    )
-    const user = userEvent.setup()
-    renderBar()
-    await startRecording(user)
-    await act(() => sleep(850))
-    await user.click(screen.getByRole("button", { name: /stop recording and transcribe/i }))
-
-    expect(await screen.findByText(/sign in with bitecodes to transcribe voice/i)).toBeInTheDocument()
-    expect(screen.getByRole("alert")).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: /copy transcript/i })).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: /record again/i })).toBeInTheDocument()
-  }, 15000)
-
-  it("offers microphone settings when mic access is blocked", async () => {
+  it("offers microphone settings when both loopback and mic access are blocked", async () => {
+    delete (navigator as any).mediaDevices.getDisplayMedia
     getUserMedia.mockRejectedValue(Object.assign(new Error("denied"), { name: "NotAllowedError" }))
     const user = userEvent.setup()
     renderBar()

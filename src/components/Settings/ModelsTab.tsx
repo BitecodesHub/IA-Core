@@ -5,6 +5,8 @@ import { modeForProviderId, type AiMode } from "../../../electron/llm/mode"
 import ProviderSection from "./ProviderSection"
 import ProviderPicker, { type ProviderKeyState } from "./ProviderPicker"
 import LocalModelSetupGuide from "./LocalModelSetupGuide"
+import MeetingKeySection from "./MeetingKeySection"
+import ResumeSection from "./ResumeSection"
 
 const REASONING: { id: ReasoningMode; label: string; hint: string }[] = [
   { id: "auto", label: "Auto", hint: "Pick Low or High per task automatically" },
@@ -168,6 +170,9 @@ const ModelsTab: React.FC<{ search?: string }> = ({ search = "" }) => {
           onChange={setMode}
         />
       </div>
+
+      <MeetingKeySection search={search} />
+      <ResumeSection search={search} />
 
       {/* Offline section */}
       {ollama && (

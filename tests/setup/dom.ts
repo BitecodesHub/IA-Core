@@ -47,6 +47,27 @@ export function makeElectronAPIMock() {
       secureStorageAvailable: true,
     })),
     setAiProviderApiKey: vi.fn(async () => ({ ok: true })),
+    getMeetingKeyStatus: vi.fn(async () => ({
+      hasKey: false,
+      secureStorageAvailable: true,
+    })),
+    setMeetingKey: vi.fn(async () => ({ ok: true, hasKey: false })),
+    testMeetingKey: vi.fn(async () => ({ ok: true, providerName: "Groq", model: "openai/gpt-oss-120b", latencyMs: 120 })),
+    getResume: vi.fn(async () => ({ fileName: "", text: "", profile: "", learned: false, updatedAt: null })),
+    saveResumeText: vi.fn(async (p: { fileName?: string; text: string }) => ({
+      ok: true,
+      resume: { fileName: p.fileName ?? "Resume", text: p.text, profile: p.text, learned: false, updatedAt: "now" },
+    })),
+    uploadResumeFile: vi.fn(async (p: { fileName: string }) => ({
+      ok: true,
+      resume: { fileName: p.fileName, text: "Sample", profile: "Sample", learned: true, updatedAt: "now" },
+    })),
+    clearResume: vi.fn(async () => ({
+      ok: true,
+      resume: { fileName: "", text: "", profile: "", learned: false, updatedAt: null },
+    })),
+    onResumeChanged: vi.fn(() => () => {}),
+    meetingChatStream: vi.fn(() => () => {}),
     testLlmConnection: vi.fn(async () => ({ success: true })),
     getOllamaModelsDetailed: vi.fn(async () => []),
     getAvailableOllamaModels: vi.fn(async () => []),

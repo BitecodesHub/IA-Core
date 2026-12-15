@@ -18,6 +18,12 @@ import { UpdateChecker } from "./updateCheck"
 import { buildHealPatch, classifyModelError, planCandidateModels } from "./llm/modelFit"
 import { shouldAutoHealthCheck } from "./llm/mode"
 import {
+  MEETING_SECRET_ID,
+  buildMeetingProviderConfig,
+  pickBestMeetingModel,
+  resolveMeetingProviderSpec,
+} from "./llm/meetingKey"
+import {
   OllamaProvider,
   OpenAICompatibleProvider,
   isOpenRouterEndpoint,
@@ -115,6 +121,7 @@ export class LLMHelper {
    */
   private visionVerdicts = new Map<string, boolean>()
   private probeImage: Promise<string | null> | null = null
+  private meetingModelCache: { keyPrefix: string; providerName: string; model: string; at: number } | null = null
 
   constructor() {
     this.initialize().catch((err) =>
@@ -882,6 +889,146 @@ IMPORTANT: Return ONLY the JSON object, without markdown formatting or code bloc
   }
 
   /**
+   * Stream a real-time meeting answer using the dedicated Meeting API key when
+   * configured, falling back seamlessly to the active provider if not set or if
+   * the meeting key fails before emitting any tokens.
+   */
+  public async meetingChatStream(
+    message: string,
+    onToken: (t: string) => void,
+    signal?: AbortSignal
+  ): Promise<string> {
+    signal?.throwIfAborted()
+    this.requireSignIn()
+    const key = SecretStore.getInstance().getProviderApiKey(MEETING_SECRET_ID)?.trim()
+    if (!key) {
+      return this.chatStream(message, onToken, signal)
+    }
+
+    const spec = resolveMeetingProviderSpec(key)
+    const config = buildMeetingProviderConfig(spec)
+    const provider = new OpenAICompatibleProvider(config, () => key)
+    const cachePrefix = key.slice(0, 12)
+    let model = ""
+    if (
+      this.meetingModelCache &&
+      this.meetingModelCache.keyPrefix === cachePrefix &&
+      Date.now() - this.meetingModelCache.at < 60_000
+    ) {
+      model = this.meetingModelCache.model
+    } else {
+      const discovered = await provider.listModels().catch((): ModelInfo[] => [])
+      signal?.throwIfAborted()
+      model = pickBestMeetingModel(discovered, spec)
+      if (model) {
+        this.meetingModelCache = { keyPrefix: cachePrefix, providerName: spec.name, model, at: Date.now() }
+      }
+    }
+
+    if (!model) {
+      return this.chatStream(message, onToken, signal)
+    }
+
+    let emitted = false
+    try {
+      return await provider.generate({
+        prompt: message,
+        model,
+        stream: true,
+        onToken: (t) => {
+          emitted = true
+          onToken(t)
+        },
+        signal,
+        options: this.generationOptions(config),
+        kind: "chat",
+      })
+    } catch (err) {
+      if (signal?.aborted || emitted) throw err
+      // Fall back to the active provider if the meeting key fails before streaming.
+      return this.chatStream(message, onToken, signal)
+    }
+  }
+
+  public async testMeetingKey(candidateKey?: string): Promise<{
+    ok: boolean
+    providerName?: string
+    model?: string
+    latencyMs?: number
+    error?: string
+  }> {
+    const key = (candidateKey ?? SecretStore.getInstance().getProviderApiKey(MEETING_SECRET_ID) ?? "").trim()
+    if (!key) {
+      return { ok: false, error: "Enter a meeting API key first." }
+    }
+    const spec = resolveMeetingProviderSpec(key)
+    const config = buildMeetingProviderConfig(spec)
+    const provider = new OpenAICompatibleProvider(config, () => key)
+    const started = Date.now()
+    try {
+      const discovered = await provider.listModels()
+      const model = pickBestMeetingModel(discovered, spec)
+      if (!model) {
+        return {
+          ok: false,
+          providerName: spec.name,
+          error: `${spec.name} returned no usable chat models for this key.`,
+        }
+      }
+      // Run a tiny 16-token probe so gateways with public /models (like OpenRouter)
+      // still verify actual API key authorization.
+      await provider.generate({
+        prompt: "Reply with OK.",
+        model,
+        stream: false,
+        options: { ...this.generationOptions(config, 0), numPredict: 16 },
+        signal: AbortSignal.timeout(15_000),
+      })
+      return {
+        ok: true,
+        providerName: spec.name,
+        model,
+        latencyMs: Date.now() - started,
+      }
+    } catch (err: any) {
+      return {
+        ok: false,
+        providerName: spec.name,
+        error: err?.message ?? `Could not verify ${spec.name} meeting key.`,
+      }
+    }
+  }
+
+  /**
+   * Distill an uploaded resume into a compact, factual brief (roles, projects,
+   * skills, metrics) so every live meeting answer stays fast and grounded.
+   * Returns null if no AI provider is ready/reachable (the raw compacted resume
+   * is still preserved on disk).
+   */
+  public async summarizeResume(resumeText: string, signal?: AbortSignal): Promise<string | null> {
+    const clean = resumeText.trim()
+    if (!clean) return null
+    const prompt = `Extract a concise, strictly factual candidate resume brief (max 350 words) for real-time interview assistance.
+Keep ONLY facts present in the resume below—never invent roles, projects, tools, or numbers.
+Include:
+- Candidate name & target/current role (if stated)
+- Work experience: company, role, dates, key achievements & metrics
+- Projects: project name, tech stack, and what the candidate built/impact
+- Core technical skills & education
+
+Resume:
+${clean}`
+    try {
+      const distilled = await this.meetingChatStream(prompt, () => {}, signal)
+      const trimmed = distilled.trim()
+      return trimmed || null
+    } catch (err: any) {
+      if (signal?.aborted) throw err
+      return null
+    }
+  }
+
+  /**
    * Screenshot analysis in two stages: READ, then SOLVE.
    *
    * Measured on a real LeetCode screenshot: llama-3.2-90b-vision transcribed
@@ -1055,6 +1202,10 @@ IMPORTANT: Return ONLY the JSON object, without markdown formatting or code bloc
   }
 
   public invalidateProviderCache(providerId?: string): void {
+    if (!providerId || providerId === MEETING_SECRET_ID) {
+      this.meetingModelCache = null
+      if (providerId === MEETING_SECRET_ID) return
+    }
     if (providerId) {
       this.modelCache.delete(providerId)
       this.autoModels.delete(providerId)

@@ -13,6 +13,9 @@ import type { ShortcutActionId, Binding } from "./config/schema"
 import { openPrivacySettings } from "./permissions"
 import { BitecodesAuth, BITECODES_PROVIDER_ID } from "./bitecodesAuth"
 import { UpdateChecker } from "./updateCheck"
+import { MEETING_SECRET_ID, resolveMeetingProviderSpec } from "./llm/meetingKey"
+import { ResumeService } from "./config/ResumeService"
+import { MAX_RESUME_FILE_BYTES, normalizeResumeText, parseResumeFileBuffer } from "./resume/parseResume"
 
 // Stealth: screenshot paths embed the OS username (via userData) and activity
 // timing is a forensic signal. Keep such logs out of production stdout/stderr.
@@ -244,6 +247,17 @@ export function initializeIpcHandlers(appState: AppState): void {
       request.finish()
     }
   })
+  ipcMain.handle("transcribe-audio-chunk", async (event, data: unknown, mimeType: unknown, id: unknown) => {
+    if (typeof data !== "string" || typeof mimeType !== "string" || !validRequestId(id)) {
+      throw new Error("Invalid audio payload.")
+    }
+    const request = requests.begin(event.sender, `audio:${id}`)
+    try {
+      return await appState.processingHelper.getLLMHelper().analyzeAudioFromBase64(data, mimeType, request.signal)
+    } finally {
+      request.finish()
+    }
+  })
   ipcMain.on("audio:cancel", (event, id: unknown) => {
     if (validRequestId(id)) requests.cancel(event.sender, `audio:${id}`)
   })
@@ -400,10 +414,116 @@ export function initializeIpcHandlers(appState: AppState): void {
     if (typeof providerId !== "string") return { ok: false, error: "Invalid provider id." }
     // The Bitecodes token is only ever written by the sign-in flow in the main
     // process. Letting the renderer store one would let it fake a sign-in.
-    if (providerId === BITECODES_PROVIDER_ID) {
-      return { ok: false, error: "Use “Sign in with Bitecodes” instead." }
+    if (providerId === BITECODES_PROVIDER_ID || providerId === MEETING_SECRET_ID) {
+      return {
+        ok: false,
+        error:
+          providerId === BITECODES_PROVIDER_ID
+            ? "Use “Sign in with Bitecodes” instead."
+            : "Use the Meeting key setting instead.",
+      }
     }
     return secrets.setProviderApiKey(providerId, String(apiKey ?? ""))
+  })
+
+  ipcMain.handle("meeting:get-key-status", async () => {
+    const key = secrets.getProviderApiKey(MEETING_SECRET_ID)
+    return {
+      hasKey: Boolean(key),
+      providerName: key ? resolveMeetingProviderSpec(key).name : undefined,
+      secureStorageAvailable: secrets.isEncryptionAvailable(),
+    }
+  })
+
+  ipcMain.handle("meeting:set-key", async (_e, apiKey: unknown) => {
+    const raw = typeof apiKey === "string" ? apiKey : String(apiKey ?? "")
+    const res = secrets.setProviderApiKey(MEETING_SECRET_ID, raw)
+    if (res.ok) {
+      appState.processingHelper.getLLMHelper().invalidateProviderCache(MEETING_SECRET_ID)
+    }
+    const stored = secrets.getProviderApiKey(MEETING_SECRET_ID)
+    return {
+      ...res,
+      hasKey: Boolean(stored),
+      providerName: stored ? resolveMeetingProviderSpec(stored).name : undefined,
+    }
+  })
+
+  ipcMain.handle("meeting:test-key", async (_e, candidateKey?: unknown) => {
+    const raw = typeof candidateKey === "string" && candidateKey.trim() ? candidateKey : undefined
+    return appState.processingHelper.getLLMHelper().testMeetingKey(raw)
+  })
+
+  // --- Candidate Resume (for resume-grounded + general meeting answers) ---
+  const resumeService = ResumeService.getInstance()
+  resumeService.onChange((data) => {
+    const win = appState.getMainWindow()
+    if (win && !win.isDestroyed()) win.webContents.send("resume:changed", data)
+  })
+
+  ipcMain.handle("resume:get", async () => resumeService.get())
+
+  ipcMain.handle("resume:save-text", async (event, payload: unknown) => {
+    const { fileName, text, learn } =
+      payload && typeof payload === "object" ? (payload as { fileName?: unknown; text?: unknown; learn?: unknown }) : {}
+    const cleaned = normalizeResumeText(typeof text === "string" ? text : "")
+    if (!cleaned) {
+      return { ok: false, error: "Paste or upload your resume first.", resume: resumeService.get() }
+    }
+    const name = typeof fileName === "string" && fileName.trim() ? fileName.trim() : "Resume"
+    let saved = resumeService.save({ fileName: name, text: cleaned })
+    if (learn !== false) {
+      const request = requests.begin(event.sender, "resume:learn")
+      try {
+        const profile = await appState.processingHelper.getLLMHelper().summarizeResume(cleaned, request.signal)
+        if (profile && request.active()) {
+          saved = resumeService.save({ fileName: name, text: cleaned, profile, learned: true })
+        }
+      } catch {
+        /* keep deterministic saved resume when offline or cancelled */
+      } finally {
+        request.finish()
+      }
+    }
+    return { ok: true, resume: saved }
+  })
+
+  ipcMain.handle("resume:upload-file", async (event, payload: unknown) => {
+    if (!payload || typeof payload !== "object") {
+      return { ok: false, error: "Invalid resume upload payload." }
+    }
+    const { fileName, base64 } = payload as { fileName?: unknown; base64?: unknown }
+    if (typeof fileName !== "string" || typeof base64 !== "string" || !base64) {
+      return { ok: false, error: "Invalid resume file." }
+    }
+    // Check base64 ceiling before decoding to avoid memory spikes.
+    if (base64.length > Math.ceil((MAX_RESUME_FILE_BYTES * 4) / 3) + 16) {
+      return { ok: false, error: "Resume file is too large (max 5 MB)." }
+    }
+    try {
+      const buffer = Buffer.from(base64, "base64")
+      const extracted = parseResumeFileBuffer(fileName, buffer)
+      let saved = resumeService.save({ fileName, text: extracted })
+      const request = requests.begin(event.sender, "resume:learn")
+      try {
+        const profile = await appState.processingHelper.getLLMHelper().summarizeResume(extracted, request.signal)
+        if (profile && request.active()) {
+          saved = resumeService.save({ fileName, text: extracted, profile, learned: true })
+        }
+      } catch {
+        /* keep deterministic saved resume when offline */
+      } finally {
+        request.finish()
+      }
+      return { ok: true, resume: saved }
+    } catch (err: any) {
+      return { ok: false, error: err?.message ?? "Could not read this resume file." }
+    }
+  })
+
+  ipcMain.handle("resume:clear", async (event) => {
+    requests.cancel(event.sender, "resume:learn")
+    return { ok: true, resume: resumeService.clear() }
   })
 
   ipcMain.handle("ai-provider:secret-status", async (_e, providerId: string) => {
@@ -540,7 +660,7 @@ export function initializeIpcHandlers(appState: AppState): void {
   // streamed back over per-request channels so the renderer needs no network. ---
   ipcMain.on("llm:chatStream", (event, payload: unknown) => {
     if (!payload || typeof payload !== "object") return
-    const { id, message } = payload as { id?: unknown; message?: unknown }
+    const { id, message, meeting } = payload as { id?: unknown; message?: unknown; meeting?: unknown }
     if (!validRequestId(id) || typeof message !== "string") return
     const request = requests.begin(event.sender, `chat:${id}`)
     const send = (channel: string, value: string) => {
@@ -550,7 +670,9 @@ export function initializeIpcHandlers(appState: AppState): void {
     Promise.resolve()
       .then(() => {
         if (!request.active()) return ""
-        return llm.chatStream(message, (t) => send(`llm:token:${id}`, t), request.signal)
+        return meeting === true
+          ? llm.meetingChatStream(message, (t) => send(`llm:token:${id}`, t), request.signal)
+          : llm.chatStream(message, (t) => send(`llm:token:${id}`, t), request.signal)
       })
       .then((full) => send(`llm:done:${id}`, full))
       .catch((err: any) => send(`llm:error:${id}`, err?.message ?? String(err)))

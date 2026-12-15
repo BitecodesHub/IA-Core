@@ -1,8 +1,19 @@
 import React, { useCallback, useEffect, useRef, useState } from "react"
 import { IoLogOutOutline } from "react-icons/io5"
-import { AlertTriangle, Loader2, Mic, Settings, Square, X } from "lucide-react"
+import { AlertTriangle, Check, Copy, Loader2, Mic, Radio, Settings, Square, X } from "lucide-react"
 import bitecodesLogo from "../../assets/bitecodes-logo.png"
 import MessageRenderer from "../ui/MessageRenderer"
+import { formatProviderError } from "../../lib/providerError"
+import {
+  UtteranceSegmenter,
+  answerCoalesceDelayMs,
+  buildMeetingAnswerPrompt,
+  cleanTranscriptChunk,
+  encodeWavBase64,
+  shouldStitchWithPreviousTurn,
+  shouldTriggerAnswer,
+  stitchTranscriptParts,
+} from "../../lib/liveMeetingAudio"
 
 interface QueueCommandsProps {
   screenshots: Array<{ path: string; preview: string }>
@@ -12,11 +23,19 @@ interface QueueCommandsProps {
   mode: "offline" | "online"
 }
 
-type VoicePhase = "idle" | "acquiring" | "recording" | "transcribing"
+type VoicePhase = "idle" | "acquiring" | "listening" | "transcribing"
+type AudioSourceMode = "meeting" | "both" | "mic"
 
-interface VoiceResponse {
-  answer?: string
-  analyzing: boolean
+interface UtteranceItem {
+  id: string
+  text: string
+  at: number
+}
+
+interface AnswerState {
+  text: string
+  streaming: boolean
+  error?: string
 }
 
 interface VoiceError {
@@ -24,11 +43,27 @@ interface VoiceError {
   kind: "mic" | "transcribe"
 }
 
-// A runaway recording must not produce a payload the transcriber cannot handle.
-const MAX_RECORD_SECONDS = 300
+interface QueuedAudioChunk {
+  base64: string
+  mimeType: string
+}
+
 const MIN_RECORD_SECONDS = 0.7
+const MAX_QUEUED_CHUNKS = 4
+const MAX_UTTERANCES = 40
+
+const SOURCE_LABELS: Record<AudioSourceMode, string> = {
+  meeting: "Meeting",
+  both: "Meeting + Mic",
+  mic: "Mic",
+}
+
+const SOURCE_ORDER: AudioSourceMode[] = ["meeting", "both", "mic"]
 
 const fmtClock = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s) % 60).padStart(2, "0")}`
+const fmtTime = (t: number) =>
+  new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+
 /** IPC wraps main-process errors: "Error invoking remote method '…': Error: <reason>". */
 const cleanIpcError = (err: unknown): string =>
   String((err as any)?.message ?? err ?? "")
@@ -48,7 +83,7 @@ function friendlyVoiceError(raw: string): VoiceError {
       message: "Could not reach Bitecodes. Check your connection and try again.",
     }
   if (/timed?\s?out|aborted/i.test(raw))
-    return { kind: "transcribe", message: "Transcription timed out. Try a shorter recording." }
+    return { kind: "transcribe", message: "Transcription timed out. Try again." }
   return { kind: "transcribe", message: raw || "Voice transcription failed. Please try again." }
 }
 
@@ -60,7 +95,7 @@ const blobToBase64 = (blob: Blob) =>
     reader.readAsDataURL(blob)
   })
 
-/** Live microphone loudness so the user can see the mic is actually hearing them. */
+/** Live audio loudness so the user can see when the meeting/mic is hearing speech. */
 const LevelMeter: React.FC<{ level: number }> = ({ level }) => (
   <span className="flex h-4 items-end gap-[2px]" aria-hidden="true">
     {[0.45, 0.75, 1, 0.75, 0.45].map((w, i) => (
@@ -73,47 +108,128 @@ const LevelMeter: React.FC<{ level: number }> = ({ level }) => (
   </span>
 )
 
+function stopStreamTracks(stream: MediaStream | null | undefined): void {
+  if (!stream) return
+  try {
+    stream.getTracks().forEach((t) => t.stop())
+  } catch {
+    /* ignore */
+  }
+}
+
 const QueueCommands: React.FC<QueueCommandsProps> = ({
   onChatToggle,
   onSettingsToggle,
   mode,
 }) => {
   const [phase, setPhase] = useState<VoicePhase>("idle")
+  const [sourceMode, setSourceMode] = useState<AudioSourceMode>("meeting")
+  const [activeSourceLabel, setActiveSourceLabel] = useState<string>("Meeting audio")
   const [elapsed, setElapsed] = useState(0)
   const [level, setLevel] = useState(0)
-  const [voiceResponse, setVoiceResponse] = useState<VoiceResponse | null>(null)
+  const [utterances, setUtterances] = useState<UtteranceItem[]>([])
+  const [transcribingCount, setTranscribingCount] = useState(0)
+  const [answerState, setAnswerState] = useState<AnswerState | null>(null)
   const [voiceError, setVoiceError] = useState<VoiceError | null>(null)
+  const [copied, setCopied] = useState(false)
+  const [panelOpen, setPanelOpen] = useState(false)
+  const [hasResumeContext, setHasResumeContext] = useState(false)
 
   const recorderRef = useRef<MediaRecorder | null>(null)
-  const streamRef = useRef<MediaStream | null>(null)
+  const streamsRef = useRef<MediaStream[]>([])
   const chunksRef = useRef<Blob[]>([])
   const startedAtRef = useRef(0)
   const audioCtxRef = useRef<AudioContext | null>(null)
+  const processorRef = useRef<ScriptProcessorNode | null>(null)
+  const segmenterRef = useRef<UtteranceSegmenter | null>(null)
   const rafRef = useRef(0)
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const requestRef = useRef(0)
   const audioRequestRef = useRef<string | null>(null)
+  const cancelAnswerRef = useRef<(() => void) | null>(null)
+  const answerGenRef = useRef(0)
+  const chunkQueueRef = useRef<QueuedAudioChunk[]>([])
+  const workerRunningRef = useRef(false)
+  const turnsRef = useRef<UtteranceItem[]>([])
+  const lastChunkAtRef = useRef(0)
+  const answeredTurnIdsRef = useRef<Set<string>>(new Set())
+  const answerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingAnswerTurnRef = useRef<UtteranceItem | null>(null)
   const busyRef = useRef(false)
   const mountedRef = useRef(true)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const transcriptScrollRef = useRef<HTMLDivElement | null>(null)
+  const resumeProfileRef = useRef<string>("")
 
-  // Own all resources, including the progress timer while transcription awaits IPC.
-  const releaseMic = useCallback(() => {
+  useEffect(() => {
+    let cancelled = false
+    const applyResume = (data?: { profile?: string; text?: string }) => {
+      if (cancelled || !data) return
+      const profile = (data.profile || data.text || "").trim()
+      resumeProfileRef.current = profile
+      setHasResumeContext(Boolean(profile))
+    }
+    window.electronAPI.getResume?.().then(applyResume).catch(() => {})
+    const off = window.electronAPI.onResumeChanged?.(applyResume)
+    return () => {
+      cancelled = true
+      off?.()
+    }
+  }, [])
+
+  // Keep transcript auto-scrolled to newest speech.
+  useEffect(() => {
+    const el = transcriptScrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [utterances.length, transcribingCount])
+
+  const releaseAudio = useCallback(() => {
     cancelAnimationFrame(rafRef.current)
     rafRef.current = 0
     if (timerRef.current !== null) clearInterval(timerRef.current)
     timerRef.current = null
-    streamRef.current?.getTracks().forEach((t) => t.stop())
-    streamRef.current = null
+    const proc = processorRef.current
+    processorRef.current = null
+    if (proc) {
+      proc.onaudioprocess = null
+      try {
+        proc.disconnect()
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const st of streamsRef.current) stopStreamTracks(st)
+    streamsRef.current = []
     const ctx = audioCtxRef.current
     audioCtxRef.current = null
     if (ctx) void ctx.close().catch(() => {})
   }, [])
 
-  const invalidateRecording = useCallback(() => {
-    requestRef.current++
+  const clearAnswerTimer = useCallback(() => {
+    if (answerTimerRef.current !== null) {
+      clearTimeout(answerTimerRef.current)
+      answerTimerRef.current = null
+    }
+    pendingAnswerTurnRef.current = null
+  }, [])
+
+  const cancelInFlightRequests = useCallback(() => {
+    clearAnswerTimer()
     if (audioRequestRef.current) window.electronAPI.cancelAudioTranscription(audioRequestRef.current)
     audioRequestRef.current = null
+    cancelAnswerRef.current?.()
+    cancelAnswerRef.current = null
+    answerGenRef.current++
+    chunkQueueRef.current = []
+    workerRunningRef.current = false
+  }, [clearAnswerTimer])
+
+  const invalidateSession = useCallback(() => {
+    requestRef.current++
+    cancelInFlightRequests()
     busyRef.current = false
+    segmenterRef.current?.reset()
+    segmenterRef.current = null
     const rec = recorderRef.current
     recorderRef.current = null
     if (rec) {
@@ -122,35 +238,207 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
       rec.onerror = null
       try {
         if (rec.state !== "inactive") rec.stop()
-      } catch { /* tracks still get released if the recorder has failed */ }
+      } catch {
+        /* tracks still get released */
+      }
     }
     chunksRef.current = []
-    releaseMic()
-  }, [releaseMic])
+    releaseAudio()
+    if (mountedRef.current) {
+      setTranscribingCount(0)
+    }
+  }, [cancelInFlightRequests, releaseAudio])
 
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
-      invalidateRecording()
+      invalidateSession()
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
     }
-  }, [invalidateRecording])
+  }, [invalidateSession])
 
-  const cancelRecording = useCallback(() => {
-    invalidateRecording()
-    setVoiceResponse(current => current ? { ...current, analyzing: false } : null)
+  const cancelListening = useCallback(() => {
+    invalidateSession()
+    setAnswerState((current) => (current ? { ...current, streaming: false } : null))
     setPhase("idle")
     setElapsed(0)
     setLevel(0)
-  }, [invalidateRecording])
+  }, [invalidateSession])
 
-  const finalizeRecording = useCallback(async (id: number, rec: MediaRecorder) => {
+  const triggerLiveAnswer = useCallback((sessionId: number, activeTurn: UtteranceItem) => {
+    if (sessionId !== requestRef.current || !mountedRef.current) return
+    const streamFn =
+      typeof window.electronAPI.meetingChatStream === "function"
+        ? window.electronAPI.meetingChatStream
+        : window.electronAPI.chatStream
+    if (typeof streamFn !== "function") return
+
+    // Supersede any older in-flight answer stream with the latest meeting context.
+    cancelAnswerRef.current?.()
+    cancelAnswerRef.current = null
+    const gen = ++answerGenRef.current
+    answeredTurnIdsRef.current.add(activeTurn.id)
+
+    const currentIndex = turnsRef.current.findIndex((t) => t.id === activeTurn.id)
+    const priorTurns = (currentIndex >= 0 ? turnsRef.current.slice(0, currentIndex) : turnsRef.current).map(
+      (t) => t.text
+    )
+    const prompt = buildMeetingAnswerPrompt(priorTurns, activeTurn.text, resumeProfileRef.current)
+    setAnswerState({ text: "", streaming: true })
+
+    let accumulated = ""
+    const cancel = streamFn(prompt, {
+      onToken: (token) => {
+        if (sessionId !== requestRef.current || gen !== answerGenRef.current || !mountedRef.current) return
+        accumulated += token
+        setAnswerState({ text: accumulated, streaming: true })
+      },
+      onDone: (full) => {
+        if (sessionId !== requestRef.current || gen !== answerGenRef.current || !mountedRef.current) return
+        cancelAnswerRef.current = null
+        const finalText = (full || accumulated).trim()
+        setAnswerState({ text: finalText, streaming: false })
+      },
+      onError: (error) => {
+        if (sessionId !== requestRef.current || gen !== answerGenRef.current || !mountedRef.current) return
+        cancelAnswerRef.current = null
+        const formatted = formatProviderError(error)
+        if (/sign in|no longer supported/i.test(formatted)) {
+          cancelListening()
+          setVoiceError(friendlyVoiceError(formatted))
+          return
+        }
+        setAnswerState((prev) => ({
+          text: prev?.text ?? accumulated,
+          streaming: false,
+          error: formatted,
+        }))
+      },
+    })
+    cancelAnswerRef.current = cancel
+  }, [cancelListening])
+
+  const scheduleLiveAnswer = useCallback((sessionId: number, activeTurn: UtteranceItem) => {
+    clearAnswerTimer()
+    if (!shouldTriggerAnswer(activeTurn.text)) return
+
+    // If more chunks are already queued or being transcribed, wait longer so
+    // they can stitch into one complete question before querying the LLM.
+    const hasPendingAudio = chunkQueueRef.current.length > 0
+    const delayMs = hasPendingAudio
+      ? Math.max(1500, answerCoalesceDelayMs(activeTurn.text))
+      : answerCoalesceDelayMs(activeTurn.text)
+
+    pendingAnswerTurnRef.current = activeTurn
+    // Show subtle waiting state if no answer is currently rendered yet.
+    setAnswerState((prev) => prev ?? { text: "", streaming: true })
+
+    answerTimerRef.current = setTimeout(() => {
+      answerTimerRef.current = null
+      const readyTurn = pendingAnswerTurnRef.current
+      pendingAnswerTurnRef.current = null
+      if (readyTurn && sessionId === requestRef.current) {
+        triggerLiveAnswer(sessionId, readyTurn)
+      }
+    }, delayMs)
+  }, [clearAnswerTimer, triggerLiveAnswer])
+
+  const drainChunkQueue = useCallback(async (sessionId: number) => {
+    if (workerRunningRef.current) return
+    workerRunningRef.current = true
+    try {
+      while (chunkQueueRef.current.length > 0) {
+        if (sessionId !== requestRef.current || !mountedRef.current) break
+        const next = chunkQueueRef.current.shift()!
+        const audioId = crypto.randomUUID()
+        audioRequestRef.current = audioId
+        setTranscribingCount((c) => c + 1)
+        try {
+          let rawText = ""
+          let timestamp = Date.now()
+          if (typeof window.electronAPI.transcribeAudioChunk === "function") {
+            const res = await window.electronAPI.transcribeAudioChunk(next.base64, next.mimeType, audioId)
+            rawText = res?.text ?? ""
+            timestamp = res?.timestamp ?? timestamp
+          } else {
+            const res = await window.electronAPI.analyzeAudioFromBase64(next.base64, next.mimeType, {
+              id: audioId,
+              onTranscribed: () => {},
+            })
+            rawText = res?.text ?? ""
+            timestamp = res?.timestamp ?? timestamp
+          }
+          if (sessionId !== requestRef.current || !mountedRef.current) break
+          const cleaned = cleanTranscriptChunk(rawText)
+          if (cleaned) {
+            setVoiceError(null)
+            const now = Date.now()
+            const currentTurns = turnsRef.current
+            const lastTurn = currentTurns[currentTurns.length - 1]
+            const gapMs = lastTurn ? now - lastChunkAtRef.current : Number.POSITIVE_INFINITY
+            const prevAnswered = Boolean(lastTurn && answeredTurnIdsRef.current.has(lastTurn.id))
+
+            let activeTurn: UtteranceItem
+            let nextTurns: UtteranceItem[]
+            if (lastTurn && shouldStitchWithPreviousTurn(lastTurn.text, cleaned, gapMs, prevAnswered)) {
+              activeTurn = {
+                ...lastTurn,
+                text: stitchTranscriptParts(lastTurn.text, cleaned),
+              }
+              nextTurns = [...currentTurns.slice(0, -1), activeTurn]
+            } else {
+              activeTurn = { id: audioId, text: cleaned, at: timestamp }
+              nextTurns = [...currentTurns, activeTurn].slice(-MAX_UTTERANCES)
+            }
+            lastChunkAtRef.current = now
+            turnsRef.current = nextTurns
+            setUtterances(nextTurns)
+            scheduleLiveAnswer(sessionId, activeTurn)
+          }
+        } catch (err) {
+          if (sessionId !== requestRef.current || !mountedRef.current) break
+          const cleanedErr = cleanIpcError(err)
+          if (!/abort|cancel/i.test(cleanedErr)) {
+            const friendly = friendlyVoiceError(cleanedErr)
+            setVoiceError(friendly)
+            // Stop automatically on auth/update blocks so the user can sign in.
+            if (/sign in|no longer supported/i.test(cleanedErr)) {
+              cancelListening()
+              break
+            }
+          }
+        } finally {
+          audioRequestRef.current = null
+          if (mountedRef.current) setTranscribingCount((c) => Math.max(0, c - 1))
+        }
+      }
+    } finally {
+      workerRunningRef.current = false
+      // Pick up any chunk pushed right as the loop exited.
+      if (chunkQueueRef.current.length > 0 && sessionId === requestRef.current && mountedRef.current) {
+        void drainChunkQueue(sessionId)
+      }
+    }
+  }, [cancelListening, scheduleLiveAnswer])
+
+  const enqueueSpeechSegment = useCallback((sessionId: number, samples: Float32Array, sampleRate: number) => {
+    if (sessionId !== requestRef.current || !mountedRef.current) return
+    const base64 = encodeWavBase64(samples, sampleRate)
+    if (chunkQueueRef.current.length >= MAX_QUEUED_CHUNKS) {
+      chunkQueueRef.current.shift()
+    }
+    chunkQueueRef.current.push({ base64, mimeType: "audio/wav" })
+    void drainChunkQueue(sessionId)
+  }, [drainChunkQueue])
+
+  const finalizeFallbackRecorder = useCallback(async (id: number, rec: MediaRecorder) => {
     if (id !== requestRef.current || recorderRef.current !== rec) return
     recorderRef.current = null
     rec.ondataavailable = null
     rec.onstop = null
     rec.onerror = null
-    releaseMic()
+    releaseAudio()
     setLevel(0)
     const seconds = (Date.now() - startedAtRef.current) / 1000
     const chunks = chunksRef.current
@@ -162,7 +450,7 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
       setElapsed(0)
       setVoiceError({
         kind: "transcribe",
-        message: "That recording was too short. Record for at least a second and try again.",
+        message: "That recording was too short. Listen for at least a second and try again.",
       })
       return
     }
@@ -184,70 +472,180 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
         onTranscribed: (early) => {
           if (id !== requestRef.current || !early.text.trim()) return
           transcribed = true
-          setVoiceResponse(early.analyzing ? { analyzing: true } : null)
-          releaseMic()
+          const cleaned = cleanTranscriptChunk(early.text)
+          if (cleaned) {
+            const item = { id: audioId, text: cleaned, at: early.timestamp }
+            turnsRef.current = [...turnsRef.current, item].slice(-MAX_UTTERANCES)
+            setUtterances(turnsRef.current)
+          }
+          setPanelOpen(true)
+          setAnswerState(early.analyzing ? { text: "", streaming: true } : null)
           busyRef.current = false
           setPhase("idle")
           setElapsed(0)
         },
       })
       if (id !== requestRef.current) return
-      const text = (result?.text ?? "").trim()
-      if (!text) {
-        setVoiceError({
-          kind: "transcribe",
-          message: "No speech was detected. Try again a little closer to the microphone.",
-        })
+      const cleaned = cleanTranscriptChunk(result?.text ?? "")
+      if (!cleaned) {
+        if (!transcribed) {
+          setVoiceError({
+            kind: "transcribe",
+            message: "No speech was detected. Check that audio is playing or speak closer to the mic.",
+          })
+        }
       } else {
-        setVoiceResponse({ answer: result?.analysis?.trim() || undefined, analyzing: false })
+        let turn = turnsRef.current.find((u) => u.id === audioId)
+        if (!turn) {
+          turn = { id: audioId, text: cleaned, at: result.timestamp }
+          turnsRef.current = [...turnsRef.current, turn].slice(-MAX_UTTERANCES)
+          setUtterances(turnsRef.current)
+        }
+        setPanelOpen(true)
+        if (result?.analysis?.trim()) {
+          setAnswerState({ text: result.analysis.trim(), streaming: false })
+        } else if (shouldTriggerAnswer(cleaned)) {
+          triggerLiveAnswer(id, turn)
+        } else {
+          setAnswerState((prev) => (prev ? { ...prev, streaming: false } : null))
+        }
         setVoiceError(null)
       }
     } catch (err) {
       if (id !== requestRef.current) return
       if (!transcribed) setVoiceError(friendlyVoiceError(cleanIpcError(err)))
+      else setAnswerState((prev) => (prev ? { ...prev, streaming: false } : null))
     } finally {
       if (id === requestRef.current) {
-        setVoiceResponse(current => current?.analyzing ? { ...current, analyzing: false } : current)
         audioRequestRef.current = null
-        releaseMic()
+        releaseAudio()
         busyRef.current = false
         setPhase("idle")
         setElapsed(0)
       }
     }
-  }, [releaseMic])
+  }, [releaseAudio, triggerLiveAnswer])
 
-  const stopRecording = useCallback(() => {
+  const stopListening = useCallback(() => {
+    const id = requestRef.current
     const rec = recorderRef.current
-    if (!rec || rec.state === "inactive") return
-    try {
-      // onstop may be queued; release the microphone immediately, keep its chunks.
-      releaseMic()
-      rec.stop()
-    } catch {
-      cancelRecording()
-      setVoiceError({ kind: "mic", message: "Could not finish recording. Please try again." })
+    if (rec && rec.state !== "inactive") {
+      try {
+        releaseAudio()
+        rec.stop()
+      } catch {
+        cancelListening()
+        setVoiceError({ kind: "mic", message: "Could not finish listening. Please try again." })
+      }
+      return
     }
-  }, [cancelRecording, releaseMic])
 
-  const startRecording = useCallback(async () => {
-    // React state has not necessarily rendered before a second activation.
+    // Real-time PCM/VAD path: flush any trailing utterance without clearing history/answers.
+    const ctx = audioCtxRef.current
+    const seg = segmenterRef.current
+    const sampleRate = ctx?.sampleRate ?? 16000
+    const tail = seg?.flush()
+    segmenterRef.current = null
+    releaseAudio()
+    busyRef.current = false
+    setPhase("idle")
+    setElapsed(0)
+    setLevel(0)
+    if (tail && tail.length > 0) {
+      enqueueSpeechSegment(id, tail, sampleRate)
+    } else if (pendingAnswerTurnRef.current) {
+      const pending = pendingAnswerTurnRef.current
+      clearAnswerTimer()
+      triggerLiveAnswer(id, pending)
+    }
+  }, [cancelListening, clearAnswerTimer, enqueueSpeechSegment, releaseAudio, triggerLiveAnswer])
+
+  const acquireAudioStreams = useCallback(async (modeChoice: AudioSourceMode): Promise<{
+    streams: MediaStream[]
+    label: string
+  }> => {
+    const media = navigator.mediaDevices
+    if (!media) throw Object.assign(new Error("Audio devices unavailable"), { name: "NotFoundError" })
+
+    const acquired: MediaStream[] = []
+    let hasLoopback = false
+    let hasMic = false
+    let micError: any = null
+
+    if ((modeChoice === "meeting" || modeChoice === "both") && typeof media.getDisplayMedia === "function") {
+      try {
+        const display = await media.getDisplayMedia({ video: true, audio: true })
+        // Stop video immediately; only loopback audio is ever kept.
+        display.getVideoTracks().forEach((t) => {
+          t.stop()
+          display.removeTrack(t)
+        })
+        if (display.getAudioTracks().length > 0) {
+          acquired.push(display)
+          hasLoopback = true
+        } else {
+          stopStreamTracks(display)
+        }
+      } catch {
+        // Loopback unavailable (e.g., non-Windows or denied); fall through to mic fallback.
+      }
+    }
+
+    const needMic = modeChoice === "mic" || modeChoice === "both" || !hasLoopback
+    if (needMic && typeof media.getUserMedia === "function") {
+      try {
+        const mic = await media.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        })
+        if (mic.getAudioTracks().length > 0) {
+          acquired.push(mic)
+          hasMic = true
+        } else {
+          stopStreamTracks(mic)
+        }
+      } catch (err) {
+        micError = err
+      }
+    }
+
+    if (acquired.length === 0) {
+      throw micError ?? Object.assign(new Error("No audio source available"), { name: "NotFoundError" })
+    }
+
+    const label =
+      hasLoopback && hasMic
+        ? "Meeting + Mic"
+        : hasLoopback
+          ? "Meeting audio"
+          : modeChoice === "meeting"
+            ? "Mic (fallback)"
+            : "Mic"
+    return { streams: acquired, label }
+  }, [])
+
+  const startListening = useCallback(async () => {
     if (busyRef.current || !mountedRef.current) return
-    invalidateRecording()
-    setVoiceResponse(current => current ? { ...current, analyzing: false } : null)
+    invalidateSession()
+    turnsRef.current = []
+    lastChunkAtRef.current = 0
+    answeredTurnIdsRef.current.clear()
+    setUtterances([])
+    setAnswerState(null)
+    setVoiceError(null)
+    setCopied(false)
     busyRef.current = true
     const id = ++requestRef.current
     setPhase("acquiring")
-    setVoiceError(null)
 
-    let stream: MediaStream
+    let streams: MediaStream[]
+    let label: string
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      })
+      const result = await acquireAudioStreams(sourceMode)
+      streams = result.streams
+      label = result.label
     } catch (err: any) {
       if (id !== requestRef.current) return
-      cancelRecording()
+      cancelListening()
       const name = err?.name ?? ""
       setVoiceError({
         kind: "mic",
@@ -255,93 +653,195 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
           name === "NotAllowedError" || name === "SecurityError"
             ? "Microphone access is blocked. Allow Notes to use the microphone, then try again."
             : name === "NotFoundError" || name === "OverconstrainedError"
-              ? "No microphone was found. Connect one and try again."
-              : "Could not start the microphone. Close other apps using it and try again.",
+              ? "No microphone or meeting audio source was found. Connect an audio device and try again."
+              : "Could not start audio capture. Close other apps blocking audio and try again.",
       })
       return
     }
+
     if (id !== requestRef.current) {
-      stream.getTracks().forEach((t) => t.stop())
+      for (const st of streams) stopStreamTracks(st)
       return
     }
-    streamRef.current = stream
+    streamsRef.current = streams
+    setActiveSourceLabel(label)
+    setPanelOpen(true)
 
-    // Loudness meter is best-effort; recording works without it.
-    try {
-      const Ctx = window.AudioContext ?? (window as any).webkitAudioContext
-      const ctx = new Ctx()
-      audioCtxRef.current = ctx
-      const analyser = ctx.createAnalyser()
-      analyser.fftSize = 512
-      ctx.createMediaStreamSource(stream).connect(analyser)
-      const data = new Uint8Array(analyser.fftSize)
-      const tick = () => {
-        if (id !== requestRef.current || !streamRef.current) return
-        analyser.getByteTimeDomainData(data)
-        let sum = 0
-        for (let i = 0; i < data.length; i++) {
-          const v = (data[i] - 128) / 128
-          sum += v * v
+    // Preferred real-time path: Web Audio API (16 kHz PCM + VAD + continuous streaming WAV chunks).
+    const Ctx = window.AudioContext ?? (window as any).webkitAudioContext
+    if (Ctx) {
+      try {
+        const ctx: AudioContext = new Ctx({ sampleRate: 16000 })
+        audioCtxRef.current = ctx
+        if (ctx.state === "suspended") void ctx.resume().catch(() => {})
+        if (typeof ctx.createScriptProcessor === "function") {
+          const mixer = ctx.createGain()
+          mixer.gain.value = 1
+          for (const st of streams) {
+            ctx.createMediaStreamSource(st).connect(mixer)
+          }
+
+          const analyser = ctx.createAnalyser()
+          analyser.fftSize = 512
+          mixer.connect(analyser)
+          const meterData = new Uint8Array(analyser.fftSize)
+          const tick = () => {
+            if (id !== requestRef.current || streamsRef.current.length === 0) return
+            analyser.getByteTimeDomainData(meterData)
+            let sum = 0
+            for (let i = 0; i < meterData.length; i++) {
+              const v = (meterData[i] - 128) / 128
+              sum += v * v
+            }
+            const next = Math.min(1, Math.sqrt(sum / meterData.length) * 3)
+            setLevel((prev) => (Math.abs(next - prev) > 0.03 ? next : prev))
+            rafRef.current = requestAnimationFrame(tick)
+          }
+          rafRef.current = requestAnimationFrame(tick)
+
+          const segmenter = new UtteranceSegmenter({ sampleRate: ctx.sampleRate })
+          segmenterRef.current = segmenter
+          const processor = ctx.createScriptProcessor(4096, 1, 1)
+          processorRef.current = processor
+          const silentOut = ctx.createGain()
+          silentOut.gain.value = 0
+
+          processor.onaudioprocess = (ev) => {
+            if (id !== requestRef.current) return
+            const input = ev.inputBuffer.getChannelData(0)
+            const segments = segmenter.push(input)
+            for (const seg of segments) {
+              enqueueSpeechSegment(id, seg, ctx.sampleRate)
+            }
+          }
+
+          mixer.connect(processor)
+          processor.connect(silentOut)
+          silentOut.connect(ctx.destination)
+
+          startedAtRef.current = Date.now()
+          setElapsed(0)
+          setPhase("listening")
+          timerRef.current = setInterval(() => {
+            if (id !== requestRef.current) return
+            setElapsed(Math.floor((Date.now() - startedAtRef.current) / 1000))
+          }, 500)
+          return
         }
-        const next = Math.min(1, Math.sqrt(sum / data.length) * 3)
-        setLevel((prev) => (Math.abs(next - prev) > 0.03 ? next : prev))
-        rafRef.current = requestAnimationFrame(tick)
+      } catch {
+        // Fall through to MediaRecorder fallback if Web Audio initialization fails.
+        const ctx = audioCtxRef.current
+        audioCtxRef.current = null
+        if (ctx) void ctx.close().catch(() => {})
       }
-      rafRef.current = requestAnimationFrame(tick)
-    } catch {
-      const ctx = audioCtxRef.current
-      audioCtxRef.current = null
-      if (ctx) void ctx.close().catch(() => {})
     }
 
+    // Fallback path (e.g., jsdom tests or environments without ScriptProcessorNode): MediaRecorder.
     try {
+      const primaryStream = streams[0]
       const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
         : undefined
-      const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream)
+      const recorder = mime
+        ? new MediaRecorder(primaryStream, { mimeType: mime })
+        : new MediaRecorder(primaryStream)
       recorderRef.current = recorder
       chunksRef.current = []
       recorder.ondataavailable = (e) => {
         if (id === requestRef.current && e.data.size > 0) chunksRef.current.push(e.data)
       }
-      recorder.onstop = () => { void finalizeRecording(id, recorder) }
+      recorder.onstop = () => {
+        void finalizeFallbackRecorder(id, recorder)
+      }
       recorder.onerror = () => {
         if (id !== requestRef.current) return
-        cancelRecording()
+        cancelListening()
         setVoiceError({ kind: "mic", message: "Recording failed. Please try again." })
       }
       startedAtRef.current = Date.now()
       recorder.start(250)
       if (id !== requestRef.current || recorderRef.current !== recorder) return
       setElapsed(0)
-      setPhase("recording")
+      setPhase("listening")
       timerRef.current = setInterval(() => {
         if (id !== requestRef.current) return
-        const s = Math.floor((Date.now() - startedAtRef.current) / 1000)
-        setElapsed(s)
-        if (s >= MAX_RECORD_SECONDS) stopRecording()
+        setElapsed(Math.floor((Date.now() - startedAtRef.current) / 1000))
       }, 250)
     } catch {
-      cancelRecording()
+      cancelListening()
       setVoiceError({ kind: "mic", message: "Could not start recording on this device. Please try again." })
     }
-  }, [cancelRecording, finalizeRecording, stopRecording, invalidateRecording])
+  }, [
+    acquireAudioStreams,
+    cancelListening,
+    enqueueSpeechSegment,
+    finalizeFallbackRecorder,
+    invalidateSession,
+    sourceMode,
+  ])
 
-  // Bubble after focused controls, but before the window-level app shortcuts.
+  // Escape stops/discards active listening before window-level shortcuts.
   useEffect(() => {
-    if (phase !== "recording" && phase !== "acquiring") return
+    if (phase !== "listening" && phase !== "acquiring") return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return
       e.preventDefault()
       e.stopPropagation()
-      cancelRecording()
+      cancelListening()
     }
     document.addEventListener("keydown", onKey)
     return () => document.removeEventListener("keydown", onKey)
-  }, [phase, cancelRecording])
+  }, [phase, cancelListening])
+
+  const cycleSourceMode = useCallback(() => {
+    if (phase !== "idle") return
+    setSourceMode((cur) => SOURCE_ORDER[(SOURCE_ORDER.indexOf(cur) + 1) % SOURCE_ORDER.length])
+  }, [phase])
+
+  const handleCopy = useCallback(async () => {
+    const transcriptText = utterances.map((u) => u.text).join("\n")
+    const answerText = answerState?.text?.trim() ?? ""
+    const payload = [transcriptText, answerText ? `\nAnswer:\n${answerText}` : ""].filter(Boolean).join("\n")
+    if (!payload) return
+    let ok = false
+    try {
+      const res = await window.electronAPI.copyToClipboard(payload)
+      ok = res?.ok !== false
+    } catch {
+      ok = false
+    }
+    if (!ok) {
+      try {
+        await navigator.clipboard.writeText(payload)
+        ok = true
+      } catch {
+        return
+      }
+    }
+    if (!mountedRef.current) return
+    setCopied(true)
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    copyTimerRef.current = setTimeout(() => setCopied(false), 1600)
+  }, [answerState?.text, utterances])
+
+  const dismissPanel = useCallback(() => {
+    if (phase === "listening" || phase === "acquiring") {
+      cancelListening()
+    } else {
+      cancelInFlightRequests()
+    }
+    turnsRef.current = []
+    lastChunkAtRef.current = 0
+    answeredTurnIdsRef.current.clear()
+    setUtterances([])
+    setAnswerState(null)
+    setPanelOpen(false)
+  }, [cancelInFlightRequests, cancelListening, phase])
+
+  const showLivePanel = panelOpen || utterances.length > 0 || Boolean(answerState)
 
   return (
-      <div className="relative z-[1000] w-fit shrink-0 p-1" data-overlay-interactive>
+    <div className="relative z-[1000] w-fit shrink-0 p-1" data-overlay-interactive>
       <style>{`
         @keyframes border-flow {
           0% { background-position: 0% 50%; }
@@ -491,6 +991,15 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
           border-color: #ffffff;
         }
 
+        .voice-scroll {
+          scrollbar-width: thin;
+          scrollbar-color: rgba(255, 255, 255, 0.3) rgba(255, 255, 255, 0.06);
+        }
+        .voice-scroll::-webkit-scrollbar { width: 6px; }
+        .voice-scroll::-webkit-scrollbar-track { background: rgba(255, 255, 255, 0.06); border-radius: 3px; }
+        .voice-scroll::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.3); border-radius: 3px; }
+        .voice-scroll::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, 0.45); }
+
         .rec-pulse { animation: rec-pulse 1.2s ease-in-out infinite; }
         @keyframes rec-pulse {
           0%, 100% { opacity: 1; }
@@ -505,7 +1014,7 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
             <img src={bitecodesLogo} alt="Bitecodes" className="w-full h-full object-contain scale-[1.3]" draggable={false} />
           </div>
           <span className="text-xs sm:text-sm font-semibold text-white whitespace-nowrap">
-          Bitecodes&apos;s AI
+            Bitecodes&apos;s AI
           </span>
         </div>
 
@@ -531,15 +1040,15 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
         {/* Separator */}
         <div className="hidden sm:block h-6 w-px bg-white/20" />
 
-        {/* Voice: record → stop/cancel → transcribe, with live feedback at every step. */}
-        {phase === "recording" ? (
+        {/* Real-time meeting listening: click once to auto-transcribe & answer continuously */}
+        {phase === "listening" ? (
           <div className="flex items-center gap-1.5" role="status" aria-live="polite">
             <button
               className="stable-button rounded-lg px-2.5 py-1 text-[11px] leading-none !bg-red-600 !border-red-400 text-white flex items-center gap-1.5"
-              onClick={stopRecording}
+              onClick={stopListening}
               type="button"
-              title="Stop and transcribe"
-              aria-label="Stop recording and transcribe"
+              title="Stop listening"
+              aria-label="Stop listening"
             >
               <Square className="w-2.5 h-2.5 fill-current" />
               <span className="whitespace-nowrap">Stop</span>
@@ -551,9 +1060,9 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
             <LevelMeter level={level} />
             <button
               className="voice-icon-btn"
-              onClick={cancelRecording}
+              onClick={cancelListening}
               type="button"
-              title="Discard recording (Esc)"
+              title="Stop and discard (Esc)"
               aria-label="Discard recording"
             >
               <X className="w-3.5 h-3.5" />
@@ -561,8 +1070,8 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
           </div>
         ) : phase === "acquiring" ? (
           <div className="flex items-center gap-1.5">
-            <span role="status" className="text-[11px]">Waiting for microphone…</span>
-            <button className="voice-icon-btn" onClick={cancelRecording} type="button" aria-label="Cancel microphone request">
+            <span role="status" className="text-[11px]">Connecting audio…</span>
+            <button className="voice-icon-btn" onClick={cancelListening} type="button" aria-label="Cancel audio request">
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -581,15 +1090,27 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
             </span>
           </button>
         ) : (
-          <button
-            className="stable-button rounded-lg px-2.5 py-1 text-[11px] leading-none text-white flex items-center gap-1.5"
-            onClick={() => void startRecording()}
-            type="button"
-            aria-label="Record voice"
-          >
-            <Mic className="w-3 h-3" />
-            <span className="whitespace-nowrap">Record</span>
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              className="stable-button rounded-lg px-2.5 py-1 text-[11px] leading-none text-white flex items-center gap-1.5"
+              onClick={() => void startListening()}
+              type="button"
+              title="Listen to meeting audio and show live transcript + answers in real time"
+              aria-label="Record voice"
+            >
+              <Radio className="w-3 h-3 text-emerald-400" />
+              <span className="whitespace-nowrap">Listen</span>
+            </button>
+            <button
+              className="rounded-md border border-white/20 px-1.5 py-1 text-[10px] leading-none text-white/75 hover:border-white/50 hover:text-white transition-colors"
+              onClick={cycleSourceMode}
+              type="button"
+              title="Audio source: Meeting (opposite side), Meeting + Mic, or Mic only"
+              aria-label={`Audio source: ${SOURCE_LABELS[sourceMode]}`}
+            >
+              {SOURCE_LABELS[sourceMode]}
+            </button>
+          </div>
         )}
 
         <button
@@ -624,16 +1145,16 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
         </button>
       </div>
 
-      {/* Error card — distinct from a transcript, with a recovery action. Stays until dismissed. */}
+      {/* Error card — distinct from live meeting panel, with a recovery action. */}
       {voiceError && (
         <div
-          className="voice-panel voice-panel-error mt-3 w-[400px] max-w-[calc(100vw-16px)] text-white"
+          className="voice-panel voice-panel-error mt-3 w-[420px] max-w-[calc(100vw-16px)] text-white"
           role="alert"
         >
           <div className="flex items-center gap-2">
             <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-red-400" />
             <span className="text-[11px] font-semibold uppercase tracking-wide text-red-300">
-              {voiceError.kind === "mic" ? "Microphone unavailable" : "Transcription failed"}
+              {voiceError.kind === "mic" ? "Audio unavailable" : "Transcription failed"}
             </span>
             <button
               className="voice-icon-btn ml-auto"
@@ -658,38 +1179,112 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
             ) : (
               <button
                 className="voice-action"
-                onClick={() => void startRecording()}
+                onClick={() => void startListening()}
                 type="button"
               >
                 <Mic className="w-3 h-3" />
-                Record again
+                Try again
               </button>
             )}
           </div>
         </div>
       )}
 
-      {/* Show only the concise answer, with a quiet progress indicator while it is generated. */}
-      {voiceResponse && (voiceResponse.answer || voiceResponse.analyzing) && (
+      {/* Live meeting transcript + real-time streaming answer panel */}
+      {showLivePanel && (
         <div
-          className="voice-panel relative mt-3 w-[400px] max-w-[calc(100vw-16px)] text-white"
+          className="voice-panel mt-3 w-[420px] max-w-[calc(100vw-16px)] text-white"
           role="status"
           aria-live="polite"
         >
-          <button
-            className="voice-icon-btn absolute right-2 top-2"
-            onClick={() => { if (phase === "idle") cancelRecording(); setVoiceResponse(null) }}
-            type="button"
-            title="Dismiss answer"
-            aria-label="Dismiss answer"
+          <div className="flex items-center gap-2">
+            <span
+              className={`inline-block w-2 h-2 rounded-full shrink-0 ${
+                phase === "listening" ? "rec-pulse bg-emerald-400" : "bg-white/40"
+              }`}
+            />
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-white/90">
+              {phase === "listening" ? `Live · ${activeSourceLabel}` : "Meeting transcript"}
+            </span>
+            {hasResumeContext && (
+              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300">
+                Resume
+              </span>
+            )}
+            <div className="ml-auto flex items-center gap-1">
+              {(utterances.length > 0 || Boolean(answerState?.text)) && (
+                <button
+                  className="voice-action"
+                  onClick={() => void handleCopy()}
+                  type="button"
+                  title="Copy transcript and answer"
+                  aria-label="Copy transcript"
+                >
+                  {copied ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                  {copied ? "Copied" : "Copy"}
+                </button>
+              )}
+              <button
+                className="voice-icon-btn"
+                onClick={dismissPanel}
+                type="button"
+                title="Dismiss"
+                aria-label="Dismiss transcript"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            ref={transcriptScrollRef}
+            className="voice-scroll mt-2 max-h-36 space-y-1.5 overflow-y-auto pr-1.5"
           >
-            <X className="w-3.5 h-3.5" />
-          </button>
-          {voiceResponse.analyzing ? (
-            <Loader2 className="h-4 w-4 animate-spin text-white/70" aria-label="Preparing answer" />
-          ) : (
-            <div className="select-text pr-7 text-[13px] leading-relaxed text-white">
-              <MessageRenderer text={voiceResponse.answer!} />
+            {utterances.length === 0 ? (
+              <p className="text-xs text-white/55">
+                {phase === "listening"
+                  ? "Listening for speech from the meeting…"
+                  : "No speech transcribed yet."}
+              </p>
+            ) : (
+              utterances.map((item) => (
+                <div key={item.id} className="select-text text-[12px] leading-relaxed text-white/90">
+                  <span className="mr-1.5 text-[10px] text-white/40 tabular-nums">{fmtTime(item.at)}</span>
+                  <span className="whitespace-pre-wrap break-words">{item.text}</span>
+                </div>
+              ))
+            )}
+            {transcribingCount > 0 && (
+              <div className="flex items-center gap-1.5 text-[11px] text-white/60">
+                <Loader2 className="h-3 w-3 animate-spin" />
+                <span>Transcribing speech…</span>
+              </div>
+            )}
+          </div>
+
+          {(answerState || phase === "listening") && (
+            <div className="mt-2.5 border-t border-white/15 pt-2">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-white/55">
+                  Live answer
+                </span>
+                {answerState?.streaming && (
+                  <Loader2 className="h-3 w-3 animate-spin text-sky-400" aria-label="Generating answer" />
+                )}
+              </div>
+              <div className="voice-scroll mt-1 max-h-56 overflow-y-auto pr-1.5 select-text break-words text-[13px] leading-relaxed text-white">
+                {answerState?.error ? (
+                  <p className="text-xs text-red-300">{answerState.error}</p>
+                ) : answerState?.text ? (
+                  <MessageRenderer text={answerState.text} />
+                ) : answerState?.streaming ? (
+                  <span className="text-xs text-white/60">Preparing answer…</span>
+                ) : (
+                  <span className="text-xs text-white/50">
+                    Answers stream here automatically as the speaker talks.
+                  </span>
+                )}
+              </div>
             </div>
           )}
         </div>

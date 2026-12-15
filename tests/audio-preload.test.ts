@@ -8,6 +8,7 @@ vi.mock("electron", () => ({ contextBridge: { exposeInMainWorld: mocks.expose },
 type Result = { text: string; timestamp: number; analysis?: string }
 let api: {
   analyzeAudioFromBase64: (data: string, mime: string, progress: { id: string; onTranscribed: (result: Result) => void }) => Promise<Result>
+  transcribeAudioChunk: (data: string, mime: string, id: string) => Promise<{ text: string; timestamp: number }>
   cancelAudioTranscription: (id: string) => void
 }
 beforeEach(async () => {
@@ -55,5 +56,14 @@ describe("audio preload progress ownership", () => {
     mocks.invoke.mockRejectedValueOnce(new Error("Unavailable"))
     await expect(api.analyzeAudioFromBase64("a", "audio/webm", { id: "failed", onTranscribed: vi.fn() })).rejects.toThrow("Unavailable")
     expect(ipc.eventNames()).toHaveLength(0)
+  })
+
+  it("invokes transcribe-audio-chunk with payload and id", async () => {
+    mocks.invoke.mockResolvedValueOnce({ text: "hello", timestamp: 42 })
+    await expect(api.transcribeAudioChunk("wavb64", "audio/wav", "chunk-1")).resolves.toEqual({
+      text: "hello",
+      timestamp: 42,
+    })
+    expect(mocks.invoke).toHaveBeenCalledWith("transcribe-audio-chunk", "wavb64", "audio/wav", "chunk-1")
   })
 })

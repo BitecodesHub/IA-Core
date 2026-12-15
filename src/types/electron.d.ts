@@ -16,6 +16,7 @@ import type { ModelDiscoveryResult, ProviderHealth } from "../../electron/llm/pr
 import type { PermissionReport } from "../../electron/permissions"
 import type { SettingsPersistenceStatus } from "../../electron/config/SettingsService"
 import type { PendingTextAction } from "../../electron/TextActionCoordinator"
+import type { ResumeData } from "../../electron/config/ResumeService"
 
 type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] }
 
@@ -61,6 +62,7 @@ export interface ElectronAPI {
     mimeType: string,
     progress: { id: string; onTranscribed: (result: { text: string; timestamp: number; analyzing: boolean }) => void }
   ) => Promise<{ text: string; analysis?: string; timestamp: number }>
+  transcribeAudioChunk: (data: string, mimeType: string, id: string) => Promise<{ text: string; timestamp: number }>
   cancelAudioTranscription: (id: string) => void
   analyzeAudioFile: (path: string) => Promise<{ text: string; analysis?: string; timestamp: number }>
   getImageBase64: (path: string) => Promise<string>
@@ -107,6 +109,37 @@ export interface ElectronAPI {
     hasApiKey: boolean
     secureStorageAvailable: boolean
   }>
+  getMeetingKeyStatus: () => Promise<{
+    hasKey: boolean
+    providerName?: string
+    secureStorageAvailable: boolean
+  }>
+  setMeetingKey: (apiKey: string) => Promise<{
+    ok: boolean
+    hasKey: boolean
+    providerName?: string
+    error?: string
+  }>
+  testMeetingKey: (candidateKey?: string) => Promise<{
+    ok: boolean
+    providerName?: string
+    model?: string
+    latencyMs?: number
+    error?: string
+  }>
+  getResume: () => Promise<ResumeData>
+  saveResumeText: (payload: { fileName?: string; text: string; learn?: boolean }) => Promise<{
+    ok: boolean
+    resume?: ResumeData
+    error?: string
+  }>
+  uploadResumeFile: (payload: { fileName: string; base64: string }) => Promise<{
+    ok: boolean
+    resume?: ResumeData
+    error?: string
+  }>
+  clearResume: () => Promise<{ ok: boolean; resume: ResumeData }>
+  onResumeChanged: (callback: (resume: ResumeData) => void) => () => void
   bitecodesStatus: () => Promise<BitecodesAuthState>
   bitecodesLogin: () => Promise<BitecodesAuthState>
   bitecodesCancel: () => Promise<BitecodesAuthState>
@@ -155,6 +188,15 @@ export interface ElectronAPI {
 
   /** Streamed local chat. Returns a cancel function. */
   chatStream: (
+    message: string,
+    handlers: {
+      onToken?: (token: string) => void
+      onDone?: (full: string) => void
+      onError?: (error: string) => void
+    }
+  ) => () => void
+  /** Streamed live meeting answer (uses dedicated Meeting key when stored). */
+  meetingChatStream: (
     message: string,
     handlers: {
       onToken?: (token: string) => void

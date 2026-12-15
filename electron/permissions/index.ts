@@ -23,7 +23,7 @@
 // The pure parts (allow-list, origin comparison, per-platform facts) live in
 // ./policy so they can be tested without an Electron runtime.
 
-import { app, session, shell, systemPreferences } from "electron"
+import { app, desktopCapturer, session, shell, systemPreferences } from "electron"
 import {
   ALLOWED_PERMISSIONS,
   hasMicrophonePrivacyPane,
@@ -74,6 +74,31 @@ export function installPermissionHandlers(allowedOrigins: string[]): void {
     // USB, Bluetooth). Left unset, Chromium's chooser UI would be a window we
     // do not content-protect.
     ses.setDevicePermissionHandler(() => false)
+
+    // System audio loopback for live meeting listening (getDisplayMedia with
+    // audio requested). Restricted to the app's own origin; on Windows Electron
+    // provides WASAPI system loopback audio without showing an OS picker. The
+    // renderer stops the video track immediately and keeps only the audio track.
+    ses.setDisplayMediaRequestHandler(async (request, callback) => {
+      try {
+        if (!isOwnOrigin(request.securityOrigin) || !request.audioRequested) {
+          callback({})
+          return
+        }
+        if (process.platform !== "win32") {
+          callback({})
+          return
+        }
+        const sources = await desktopCapturer.getSources({ types: ["screen"] })
+        if (sources.length === 0) {
+          callback({})
+          return
+        }
+        callback({ video: sources[0], audio: "loopback" })
+      } catch {
+        callback({})
+      }
+    })
   }
 
   apply(session.defaultSession)
