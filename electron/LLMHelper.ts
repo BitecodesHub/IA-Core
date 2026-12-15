@@ -908,23 +908,7 @@ IMPORTANT: Return ONLY the JSON object, without markdown formatting or code bloc
     const spec = resolveMeetingProviderSpec(key)
     const config = buildMeetingProviderConfig(spec)
     const provider = new OpenAICompatibleProvider(config, () => key)
-    const cachePrefix = key.slice(0, 12)
-    let model = ""
-    if (
-      this.meetingModelCache &&
-      this.meetingModelCache.keyPrefix === cachePrefix &&
-      Date.now() - this.meetingModelCache.at < 60_000
-    ) {
-      model = this.meetingModelCache.model
-    } else {
-      const discovered = await provider.listModels().catch((): ModelInfo[] => [])
-      signal?.throwIfAborted()
-      model = pickBestMeetingModel(discovered, spec)
-      if (model) {
-        this.meetingModelCache = { keyPrefix: cachePrefix, providerName: spec.name, model, at: Date.now() }
-      }
-    }
-
+    const model = await this.resolveCachedMeetingModel(key, spec, provider, signal)
     if (!model) {
       return this.chatStream(message, onToken, signal)
     }
@@ -943,11 +927,46 @@ IMPORTANT: Return ONLY the JSON object, without markdown formatting or code bloc
         options: this.generationOptions(config),
         kind: "chat",
       })
-    } catch (err) {
+    } catch (err: any) {
       if (signal?.aborted || emitted) throw err
+      const kind = classifyModelError(err?.message ?? String(err))
+      if (kind === "gone" || kind === "unavailable") this.meetingModelCache = null
       // Fall back to the active provider if the meeting key fails before streaming.
       return this.chatStream(message, onToken, signal)
     }
+  }
+
+  private async resolveCachedMeetingModel(
+    key: string,
+    spec: ReturnType<typeof resolveMeetingProviderSpec>,
+    provider: OpenAICompatibleProvider,
+    signal?: AbortSignal
+  ): Promise<string> {
+    const cachePrefix = key.slice(0, 12)
+    if (
+      this.meetingModelCache &&
+      this.meetingModelCache.keyPrefix === cachePrefix &&
+      Date.now() - this.meetingModelCache.at < 15 * 60_000
+    ) {
+      return this.meetingModelCache.model
+    }
+    const discovered = await provider.listModels().catch((): ModelInfo[] => [])
+    signal?.throwIfAborted()
+    const model = pickBestMeetingModel(discovered, spec)
+    if (model) {
+      this.meetingModelCache = { keyPrefix: cachePrefix, providerName: spec.name, model, at: Date.now() }
+    }
+    return model
+  }
+
+  /** Pre-resolve the meeting model when listening starts so answers have zero discovery delay. */
+  public async warmMeetingModel(): Promise<void> {
+    const key = SecretStore.getInstance().getProviderApiKey(MEETING_SECRET_ID)?.trim()
+    if (!key) return
+    const spec = resolveMeetingProviderSpec(key)
+    const config = buildMeetingProviderConfig(spec)
+    const provider = new OpenAICompatibleProvider(config, () => key)
+    await this.resolveCachedMeetingModel(key, spec, provider).catch(() => "")
   }
 
   public async testMeetingKey(candidateKey?: string): Promise<{

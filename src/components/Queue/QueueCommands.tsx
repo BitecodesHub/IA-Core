@@ -44,8 +44,8 @@ interface VoiceError {
 }
 
 interface QueuedAudioChunk {
-  base64: string
-  mimeType: string
+  samples: Float32Array
+  sampleRate: number
 }
 
 const MIN_RECORD_SECONDS = 0.7
@@ -155,6 +155,7 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
   const answeredTurnIdsRef = useRef<Set<string>>(new Set())
   const answerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pendingAnswerTurnRef = useRef<UtteranceItem | null>(null)
+  const speakerActiveRef = useRef(false)
   const busyRef = useRef(false)
   const mountedRef = useRef(true)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -227,6 +228,7 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
   const invalidateSession = useCallback(() => {
     requestRef.current++
     cancelInFlightRequests()
+    speakerActiveRef.current = false
     busyRef.current = false
     segmenterRef.current?.reset()
     segmenterRef.current = null
@@ -323,12 +325,15 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
     clearAnswerTimer()
     if (!shouldTriggerAnswer(activeTurn.text)) return
 
-    // If more chunks are already queued or being transcribed, wait longer so
-    // they can stitch into one complete question before querying the LLM.
-    const hasPendingAudio = chunkQueueRef.current.length > 0
-    const delayMs = hasPendingAudio
-      ? Math.max(1500, answerCoalesceDelayMs(activeTurn.text))
-      : answerCoalesceDelayMs(activeTurn.text)
+    // If the interviewer is actively speaking or another chunk is already queued,
+    // wait briefly so the upcoming chunk can stitch into the same full question.
+    const waitingForMoreSpeech = chunkQueueRef.current.length > 0 || speakerActiveRef.current
+    const delayMs = waitingForMoreSpeech ? 800 : answerCoalesceDelayMs(activeTurn.text)
+
+    if (delayMs === 0) {
+      triggerLiveAnswer(sessionId, activeTurn)
+      return
+    }
 
     pendingAnswerTurnRef.current = activeTurn
     // Show subtle waiting state if no answer is currently rendered yet.
@@ -350,7 +355,27 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
     try {
       while (chunkQueueRef.current.length > 0) {
         if (sessionId !== requestRef.current || !mountedRef.current) break
-        const next = chunkQueueRef.current.shift()!
+        const first = chunkQueueRef.current.shift()!
+        // Merge any backlogged PCM chunks of the same sample rate into a single
+        // Whisper call so transcription never falls behind live speech.
+        const batch: Float32Array[] = [first.samples]
+        while (
+          chunkQueueRef.current.length > 0 &&
+          chunkQueueRef.current[0].sampleRate === first.sampleRate
+        ) {
+          batch.push(chunkQueueRef.current.shift()!.samples)
+        }
+        let mergedSamples = first.samples
+        if (batch.length > 1) {
+          const total = batch.reduce((n, b) => n + b.length, 0)
+          mergedSamples = new Float32Array(total)
+          let offset = 0
+          for (const b of batch) {
+            mergedSamples.set(b, offset)
+            offset += b.length
+          }
+        }
+        const wavBase64 = encodeWavBase64(mergedSamples, first.sampleRate)
         const audioId = crypto.randomUUID()
         audioRequestRef.current = audioId
         setTranscribingCount((c) => c + 1)
@@ -358,11 +383,11 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
           let rawText = ""
           let timestamp = Date.now()
           if (typeof window.electronAPI.transcribeAudioChunk === "function") {
-            const res = await window.electronAPI.transcribeAudioChunk(next.base64, next.mimeType, audioId)
+            const res = await window.electronAPI.transcribeAudioChunk(wavBase64, "audio/wav", audioId)
             rawText = res?.text ?? ""
             timestamp = res?.timestamp ?? timestamp
           } else {
-            const res = await window.electronAPI.analyzeAudioFromBase64(next.base64, next.mimeType, {
+            const res = await window.electronAPI.analyzeAudioFromBase64(wavBase64, "audio/wav", {
               id: audioId,
               onTranscribed: () => {},
             })
@@ -424,11 +449,10 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
 
   const enqueueSpeechSegment = useCallback((sessionId: number, samples: Float32Array, sampleRate: number) => {
     if (sessionId !== requestRef.current || !mountedRef.current) return
-    const base64 = encodeWavBase64(samples, sampleRate)
     if (chunkQueueRef.current.length >= MAX_QUEUED_CHUNKS) {
       chunkQueueRef.current.shift()
     }
-    chunkQueueRef.current.push({ base64, mimeType: "audio/wav" })
+    chunkQueueRef.current.push({ samples, sampleRate })
     void drainChunkQueue(sessionId)
   }, [drainChunkQueue])
 
@@ -636,6 +660,9 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
     busyRef.current = true
     const id = ++requestRef.current
     setPhase("acquiring")
+    // Pre-warm the Meeting key model list in parallel with audio acquisition so the
+    // first answer starts streaming immediately with zero discovery round-trip.
+    window.electronAPI.warmMeetingModel?.()
 
     let streams: MediaStream[]
     let label: string
@@ -701,15 +728,32 @@ const QueueCommands: React.FC<QueueCommandsProps> = ({
 
           const segmenter = new UtteranceSegmenter({ sampleRate: ctx.sampleRate })
           segmenterRef.current = segmenter
-          const processor = ctx.createScriptProcessor(4096, 1, 1)
+          const processor = ctx.createScriptProcessor(1024, 1, 1)
           processorRef.current = processor
           const silentOut = ctx.createGain()
           silentOut.gain.value = 0
 
           processor.onaudioprocess = (ev) => {
             if (id !== requestRef.current) return
+            const wasSpeaking = speakerActiveRef.current
             const input = ev.inputBuffer.getChannelData(0)
             const segments = segmenter.push(input)
+            const speakingNow = segmenter.isSpeaking()
+            speakerActiveRef.current = speakingNow
+            if (speakingNow && answerTimerRef.current !== null && pendingAnswerTurnRef.current) {
+              // Speaker resumed mid-question — hold off firing until this new audio finishes.
+              clearTimeout(answerTimerRef.current)
+              answerTimerRef.current = null
+            } else if (
+              wasSpeaking &&
+              !speakingNow &&
+              segments.length === 0 &&
+              pendingAnswerTurnRef.current &&
+              answerTimerRef.current === null
+            ) {
+              // False-positive click was discarded by VAD — resume pending answer timer.
+              scheduleLiveAnswer(id, pendingAnswerTurnRef.current)
+            }
             for (const seg of segments) {
               enqueueSpeechSegment(id, seg, ctx.sampleRate)
             }

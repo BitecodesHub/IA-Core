@@ -127,6 +127,7 @@ export interface ElectronAPI {
     latencyMs?: number
     error?: string
   }>
+  warmMeetingModel: () => void
   getResume: () => Promise<ResumeData>
   saveResumeText: (payload: { fileName?: string; text: string; learn?: boolean }) => Promise<{
     ok: boolean

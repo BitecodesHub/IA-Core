@@ -134,13 +134,13 @@ export class UtteranceSegmenter {
   constructor(opts: SegmenterOptions = {}) {
     this.sampleRate = opts.sampleRate ?? TARGET_SAMPLE_RATE
     const msToSamples = (ms: number) => Math.round((this.sampleRate * ms) / 1000)
-    this.preRollMaxSamples = msToSamples(opts.preRollMs ?? 450)
-    this.silenceFlushSamples = msToSamples(opts.silenceFlushMs ?? 1400)
-    this.minUtteranceSamples = msToSamples(opts.minUtteranceMs ?? 550)
-    this.minActiveSpeechSamples = msToSamples(opts.minActiveSpeechMs ?? 240)
-    this.softFlushSamples = msToSamples(opts.softFlushMs ?? 14000)
-    this.maxUtteranceSamples = msToSamples(opts.maxUtteranceMs ?? 22000)
-    this.overlapSamples = msToSamples(opts.overlapMs ?? 350)
+    this.preRollMaxSamples = msToSamples(opts.preRollMs ?? 350)
+    this.silenceFlushSamples = msToSamples(opts.silenceFlushMs ?? 550)
+    this.minUtteranceSamples = msToSamples(opts.minUtteranceMs ?? 450)
+    this.minActiveSpeechSamples = msToSamples(opts.minActiveSpeechMs ?? 200)
+    this.softFlushSamples = msToSamples(opts.softFlushMs ?? 4500)
+    this.maxUtteranceSamples = msToSamples(opts.maxUtteranceMs ?? 6500)
+    this.overlapSamples = msToSamples(opts.overlapMs ?? 250)
     this.minSpeechRms = opts.minSpeechRms ?? 0.012
   }
 
@@ -359,16 +359,16 @@ export function stitchTranscriptParts(prevText: string, nextText: string): strin
 }
 
 /**
- * Return how long (ms) to wait before triggering an LLM answer for the current
- * turn: fast (~250ms) when it looks like a finished question, or ~1500ms when
- * it looks like the incomplete setup of a longer multi-part question.
+ * Return how long (ms) to wait after the final chunk transcribes before firing
+ * the LLM: 0ms when the question looks complete, or a brief 450ms window if
+ * it looks like an incomplete clause while the speaker might continue.
  */
 export function answerCoalesceDelayMs(turnText: string): number {
   const t = turnText.trim()
-  if (!t) return 1500
-  if (TRAILING_INCOMPLETE_RE.test(t) || !/[.!?]$/.test(t)) return 1500
-  if (QUESTION_COMPLETE_RE.test(t)) return 250
-  return 1000
+  if (!t) return 450
+  if (TRAILING_INCOMPLETE_RE.test(t) || !/[.!?]$/.test(t)) return 450
+  if (QUESTION_COMPLETE_RE.test(t)) return 0
+  return 200
 }
 
 /** Build a context-aware prompt for realistic interview & meeting Q&A. */

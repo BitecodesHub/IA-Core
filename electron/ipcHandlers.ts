@@ -454,6 +454,10 @@ export function initializeIpcHandlers(appState: AppState): void {
     return appState.processingHelper.getLLMHelper().testMeetingKey(raw)
   })
 
+  ipcMain.on("meeting:warm", () => {
+    void appState.processingHelper.getLLMHelper().warmMeetingModel().catch(() => {})
+  })
+
   // --- Candidate Resume (for resume-grounded + general meeting answers) ---
   const resumeService = ResumeService.getInstance()
   resumeService.onChange((data) => {

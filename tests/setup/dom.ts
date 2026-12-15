@@ -53,6 +53,7 @@ export function makeElectronAPIMock() {
     })),
     setMeetingKey: vi.fn(async () => ({ ok: true, hasKey: false })),
     testMeetingKey: vi.fn(async () => ({ ok: true, providerName: "Groq", model: "openai/gpt-oss-120b", latencyMs: 120 })),
+    warmMeetingModel: vi.fn(),
     getResume: vi.fn(async () => ({ fileName: "", text: "", profile: "", learned: false, updatedAt: null })),
     saveResumeText: vi.fn(async (p: { fileName?: string; text: string }) => ({
       ok: true,

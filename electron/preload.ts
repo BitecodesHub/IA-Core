@@ -112,6 +112,7 @@ interface ElectronAPI {
     latencyMs?: number
     error?: string
   }>
+  warmMeetingModel: () => void
   getResume: () => Promise<ResumeData>
   saveResumeText: (payload: { fileName?: string; text: string; learn?: boolean }) => Promise<{
     ok: boolean
@@ -368,6 +369,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
   getMeetingKeyStatus: () => ipcRenderer.invoke("meeting:get-key-status"),
   setMeetingKey: (apiKey: string) => ipcRenderer.invoke("meeting:set-key", apiKey),
   testMeetingKey: (candidateKey?: string) => ipcRenderer.invoke("meeting:test-key", candidateKey),
+  warmMeetingModel: () => ipcRenderer.send("meeting:warm"),
   getResume: () => ipcRenderer.invoke("resume:get"),
   saveResumeText: (payload: { fileName?: string; text: string; learn?: boolean }) =>
     ipcRenderer.invoke("resume:save-text", payload),

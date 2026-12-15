@@ -151,7 +151,7 @@ describe("liveMeetingAudio", () => {
       )
     ).toBe("Suppose you have a payment service with three replicas and Redis goes down?")
 
-    expect(answerCoalesceDelayMs("Suppose you have a payment service with")).toBe(1500)
-    expect(answerCoalesceDelayMs("How would you debug Redis timeouts?")).toBe(250)
+    expect(answerCoalesceDelayMs("Suppose you have a payment service with")).toBe(450)
+    expect(answerCoalesceDelayMs("How would you debug Redis timeouts?")).toBe(0)
   })
 })
